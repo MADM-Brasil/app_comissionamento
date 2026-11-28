@@ -5,6 +5,7 @@ import { createHash, randomUUID } from 'crypto';
 import multer from 'multer';
 import path from 'path';
 import fs from 'fs';
+import { fileURLToPath } from 'url';
 import { pool } from '../services/bd/db.js';
 import teamsNotificador from '../suporte/teams_notificacoes.js';
 import { broadcastNotification } from './notificacoes.js';
@@ -375,6 +376,14 @@ function historyScope(req) {
 // Upload: autenticação já executada pelo router.use acima.
 const uploadDir = path.join(process.cwd(), 'uploads', 'suporte');
 fs.mkdirSync(uploadDir, { recursive: true });
+// Pastas onde anexos podem ter sido gravados (depende do cwd ao iniciar o servidor).
+const ROUTES_DIR = path.dirname(fileURLToPath(import.meta.url));
+const UPLOAD_DIRS_LEITURA = [
+  uploadDir,
+  path.resolve(ROUTES_DIR, '..', 'uploads', 'suporte'),        // backend/uploads/suporte
+  path.resolve(ROUTES_DIR, '..', '..', 'uploads', 'suporte'),  // <raiz>/uploads/suporte
+  ...(process.env.SUPPORT_UPLOAD_DIR ? [path.resolve(process.env.SUPPORT_UPLOAD_DIR)] : []),
+];
 const allowedExtensions = new Set(['.jpeg', '.jpg', '.png', '.gif', '.webp', '.pdf', '.doc', '.docx', '.xls', '.xlsx', '.txt', '.zip']);
 const upload = multer({
   storage: multer.diskStorage({
@@ -1166,7 +1175,11 @@ router.get('/ticket-suporte', requireNonJuridico, asyncRoute(async (req, res) =>
            COALESCE(metadados->>'solicitante_nome','') AS solicitante_nome,
            COALESCE(metadados->>'equipe_nome','') AS equipe_nome,
            COALESCE(metadados->>'observacao_sales_ops','') AS observacao_sales_ops,
-           encaminhado_em AS criado_em, concluido_em
+           COALESCE(metadados->>'solicitante_email','') AS solicitante_email,
+           COALESCE(categoria,'') AS categoria, prioridade,
+           CASE WHEN jsonb_typeof(metadados->'arquivos') = 'array'
+                THEN metadados->'arquivos' ELSE '[]'::jsonb END AS arquivos,
+           encaminhado_em AS criado_em, atualizado_em, concluido_em
     FROM app_comissionamento.tickets_suporte
     WHERE tipo_ticket = 'Reporte'
       AND ($1::text IS NULL OR LOWER(TRIM(metadados->>'solicitante_email')) = $1)
@@ -1176,6 +1189,89 @@ router.get('/ticket-suporte', requireNonJuridico, asyncRoute(async (req, res) =>
   res.json({ success: true, data: result.rows.slice(0, limit),
     pagination: { page, limit, hasMore: result.rows.length > limit } });
 }));
+
+// ============================================================
+// GET /tickets-suporte/:id/anexos/:indice — Abrir anexo de um reporte
+// Permitido para Coordenador+ (Visão SalesOps) ou o próprio solicitante.
+// Aceita registros novos (campo `arquivo`) e legados (só `url`).
+// ============================================================
+router.get('/tickets-suporte/:id/anexos/:indice', asyncRoute(async (req, res) => {
+  try {
+    await enviarAnexoReporte(req, res);
+  } catch (error) {
+    if (!error.status) console.error('[suporte/anexos] Erro inesperado:', error);
+    throw error;
+  }
+}));
+
+async function enviarAnexoReporte(req, res) {
+  const id = recordId(req.params.id);
+  const indice = Number.parseInt(req.params.indice, 10);
+  if (!Number.isInteger(indice) || indice < 0) throw fail(400, 'Anexo inválido.');
+
+  const result = await pool.query(`
+    SELECT metadados FROM app_comissionamento.tickets_suporte
+    WHERE id_ticket = $1 AND tipo_ticket = 'Reporte'`, [id]);
+  if (!result.rows.length) throw fail(404, 'Reporte não encontrado.');
+  const meta = parseJsonObject(result.rows[0].metadados) || {};
+
+  const actorLevel = req.supportLevel || accessControl.getEffectiveAccessLevel(req.supportActor);
+  const isCoordOrAdmin = actorLevel >= accessControl.LEVELS.COORDENADOR;
+  const isOwner = String(meta.solicitante_email || '').trim().toLowerCase()
+    === String(req.supportActor?.email || '').trim().toLowerCase();
+  if (!isCoordOrAdmin && !isOwner) throw fail(403, 'Sem permissão para abrir este anexo.');
+
+  const anexo = Array.isArray(meta.arquivos) ? meta.arquivos[indice] : null;
+  if (!anexo) throw fail(404, 'Anexo não encontrado.');
+
+  let stored = anexo.arquivo || null;
+  if (!stored && anexo.url) {
+    try { stored = decodeURIComponent(new URL(anexo.url).pathname.split('/').pop() || ''); } catch { stored = null; }
+  }
+  stored = stored ? path.basename(stored) : null;
+  if (!stored) throw fail(404, 'Arquivo do anexo não registrado.');
+
+  // O upload grava em process.cwd()/uploads/suporte, que muda conforme a
+  // pasta de onde o servidor foi iniciado (raiz do projeto x /backend).
+  // Procura nas pastas possíveis antes de desistir.
+  const candidatos = [...new Set(UPLOAD_DIRS_LEITURA.map(dir => path.resolve(dir, stored)))]
+    .filter(p => UPLOAD_DIRS_LEITURA.some(dir => p.startsWith(path.resolve(dir) + path.sep)));
+  const fullPath = candidatos.find(p => fs.existsSync(p));
+  if (!fullPath) {
+    console.error('[suporte/anexos] Arquivo não encontrado. Procurado em:', candidatos);
+    throw fail(404, 'Arquivo não encontrado no servidor.');
+  }
+
+  const nome = String(anexo.nome || stored).replace(/[\u0000-\u001F\u007F"\\;]/g, '_');
+  const download = req.query.download === '1';
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Content-Disposition',
+    `${download ? 'attachment' : 'inline'}; filename="${nome.replace(/[^\x20-\x7E]/g, '_')}"; filename*=UTF-8''${encodeURIComponent(nome)}`);
+  const ext = path.extname(stored).toLowerCase();
+  const MIME = {
+    '.pdf': 'application/pdf', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
+    '.gif': 'image/gif', '.webp': 'image/webp', '.txt': 'text/plain; charset=utf-8',
+    '.doc': 'application/msword',
+    '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    '.xls': 'application/vnd.ms-excel',
+    '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    '.zip': 'application/zip',
+  };
+  res.setHeader('Content-Type', MIME[ext] || 'application/octet-stream');
+  const stat = await fs.promises.stat(fullPath);
+  res.setHeader('Content-Length', String(stat.size));
+  await new Promise((resolve, reject) => {
+    const stream = fs.createReadStream(fullPath);
+    stream.on('error', reject);
+    res.on('finish', resolve);
+    res.on('close', resolve);
+    stream.pipe(res);
+  }).catch(error => {
+    console.error(`[suporte/anexos] Falha ao enviar ${fullPath}:`, error);
+    if (!res.headersSent) throw fail(500, 'Falha ao ler o arquivo do anexo.');
+    res.destroy(error);
+  });
+}
 
 // ============================================================
 // POST /ticket-suporte — Reportar problema
@@ -1190,6 +1286,16 @@ router.post('/ticket-suporte', requireNonJuridico, upload.array('arquivos', 5), 
   const hasFiles = uploadedFiles.length > 0;
   const configuredUrl = process.env.SUPPORT_PUBLIC_BASE_URL || process.env.APP_PUBLIC_URL;
 
+  // Todos os arquivos ficam registrados (com o nome salvo em disco) para que
+  // a Visão SalesOps consiga abri-los via /tickets-suporte/:id/anexos/:indice,
+  // mesmo sem URL pública configurada. `attachments` segue só com os que têm link.
+  const arquivosRegistrados = uploadedFiles.map(file => ({
+    nome: file.originalname,
+    arquivo: file.filename,
+    tipo: file.mimetype || null,
+    tamanho: file.size ?? null,
+    url: null,
+  }));
   let attachments = [];
   if (hasFiles) {
     if (!configuredUrl) {
@@ -1218,11 +1324,12 @@ router.post('/ticket-suporte', requireNonJuridico, upload.array('arquivos', 5), 
         nome: file.originalname,
         url: new URL(`/uploads/suporte/${encodeURIComponent(file.filename)}`, base.origin).href,
       }));
+      attachments.forEach((a, i) => { arquivosRegistrados[i].url = a.url; });
     }
   }
 
   const metadata = {
-    arquivos: attachments,
+    arquivos: arquivosRegistrados,
     solicitante_nome: actor.nome || actor.email,
     solicitante_email: actor.email,
     equipe_nome: actor.nome_equipe || '',
@@ -1834,8 +1941,11 @@ router.post('/tickets-movimentacao/:id/reprocessar', asyncRoute(async (req, res)
   const isCoordinatorOrAbove =
     actorLevel >= accessControl.LEVELS.COORDENADOR ||
     actorLevel === accessControl.LEVELS.ASSESSOR_PLUS;
+  // Supervisor também reprocessa (botão da aba Movimentar), limitado aos
+  // mesmos status elegíveis; "coordenador" segue exclusivo do coordenador.
+  const isSupervisor = actorLevel === accessControl.LEVELS.SUPERVISAO;
 
-  if (!isCoordinatorOrAbove) {
+  if (!isCoordinatorOrAbove && !isSupervisor) {
     throw fail(403, 'Sem permissão para reprocessar.');
   }
 
