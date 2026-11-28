@@ -170,6 +170,20 @@ interface TicketSuporte {
   status: string;
   observacao_sales_ops?: string;
   criado_em: string;
+  solicitante_email?: string;
+  categoria?: string;
+  prioridade?: string;
+  atualizado_em?: string | null;
+  concluido_em?: string | null;
+  arquivos?: AnexoReporte[];
+}
+
+interface AnexoReporte {
+  nome: string;
+  arquivo?: string | null;
+  url?: string | null;
+  tipo?: string | null;
+  tamanho?: number | null;
 }
 
 interface ProdutoConfig {
@@ -3515,6 +3529,7 @@ function ReportesSuporteTab() {
   const [editForm, setEditForm] = useState<{ status: string; observacao_sales_ops: string }>({ status: "", observacao_sales_ops: "" });
   const [saving, setSaving] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [detalheTicket, setDetalheTicket] = useState<TicketSuporte | null>(null);
 
   const carregarReportes = async () => {
     try {
@@ -3659,6 +3674,7 @@ function ReportesSuporteTab() {
                   <th>Equipe</th>
                   <th>Título</th>
                   <th>Status</th>
+                  <th>Anexos</th>
                   <th>Obs. Comercial</th>
                   <th className="w-20">Ações</th>
                 </tr>
@@ -3678,12 +3694,33 @@ function ReportesSuporteTab() {
                           {statusInfo.icon} {statusInfo.label}
                         </span>
                       </td>
+                      <td>
+                        {(ticket.arquivos?.length ?? 0) > 0 ? (
+                          <button
+                            type="button"
+                            onClick={() => setDetalheTicket(ticket)}
+                            className="inline-flex items-center gap-1 text-sm text-[#2F6FED] hover:underline"
+                            title="Ver anexos"
+                          >
+                            <Paperclip className="w-3 h-3" /> {ticket.arquivos!.length}
+                          </button>
+                        ) : (
+                          <span className="text-[#94a3b8]">—</span>
+                        )}
+                      </td>
                       <td className="max-w-[200px]">
                         <span className="block whitespace-pre-wrap break-words" title={ticket.observacao_sales_ops}>
                           {ticket.observacao_sales_ops || "—"}
                         </span>
                       </td>
-                      <td>
+                      <td className="whitespace-nowrap">
+                        <button
+                          onClick={() => setDetalheTicket(ticket)}
+                          className="p-2 rounded-lg hover:bg-[#f1f5f9] text-[#64748b] hover:text-[#2F6FED] transition-colors"
+                          title="Ver detalhes"
+                        >
+                          <Eye className="w-4 h-4" />
+                        </button>
                         <button
                           onClick={() => openEditModal(ticket)}
                           className="p-2 rounded-lg hover:bg-[#f1f5f9] text-[#64748b] hover:text-[#2F6FED] transition-colors"
@@ -3708,6 +3745,7 @@ function ReportesSuporteTab() {
         onSave={saveEdit}
         saving={saving}
       >
+        {editingTicket && <ReporteDetalhesConteudo ticket={editingTicket} compacto />}
         <div>
           <label className="block text-sm font-medium text-[#0f172a] mb-2">Status</label>
           <select
@@ -3736,10 +3774,172 @@ function ReportesSuporteTab() {
           />
         </div>
       </EditModal>
+      <ReporteDetalhesModal
+        ticket={detalheTicket}
+        onClose={() => setDetalheTicket(null)}
+        onEditar={(t) => {
+          setDetalheTicket(null);
+          openEditModal(t);
+        }}
+      />
     </div>
   );
 }
 
+
+// ---------------------------------------------------------------------
+// Detalhes do reporte (Visão SalesOps › Reportes)
+// ---------------------------------------------------------------------
+function anexoHref(ticketId: number, indice: number, download = false) {
+  return `${API_BASE}/suporte/tickets-suporte/${ticketId}/anexos/${indice}${download ? "?download=1" : ""}`;
+}
+
+function formatarTamanho(bytes?: number | null) {
+  if (bytes == null || !Number.isFinite(bytes)) return "";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function formatarDataHora(valor?: string | null) {
+  if (!valor) return "—";
+  const d = new Date(valor);
+  return Number.isNaN(d.getTime()) ? "—" : d.toLocaleString("pt-BR");
+}
+
+function ehImagem(anexo: AnexoReporte) {
+  const ref = (anexo.tipo || anexo.nome || anexo.arquivo || "").toLowerCase();
+  return /^image\//.test(ref) || /\.(png|jpe?g|gif|webp)$/.test(ref);
+}
+
+function ReporteDetalhesConteudo({ ticket, compacto = false }: { ticket: TicketSuporte; compacto?: boolean }) {
+  const anexos = ticket.arquivos ?? [];
+  const statusInfo = getStatusInfo(ticket.status || "ENVIADO");
+  return (
+    <div className="space-y-4">
+      {!compacto && (
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm">
+          <div><span className="text-[#64748b]">Solicitante:</span> <strong>{ticket.solicitante_nome || "—"}</strong></div>
+          <div><span className="text-[#64748b]">E-mail:</span> {ticket.solicitante_email || "—"}</div>
+          <div><span className="text-[#64748b]">Equipe:</span> {ticket.equipe_nome || "—"}</div>
+          <div>
+            <span className="text-[#64748b]">Status:</span>{" "}
+            <span className={cn("badge", statusInfo.className)}>{statusInfo.icon} {statusInfo.label}</span>
+          </div>
+          <div><span className="text-[#64748b]">Aberto em:</span> {formatarDataHora(ticket.criado_em)}</div>
+          <div><span className="text-[#64748b]">Atualizado em:</span> {formatarDataHora(ticket.atualizado_em)}</div>
+          {ticket.concluido_em && (
+            <div><span className="text-[#64748b]">Concluído em:</span> {formatarDataHora(ticket.concluido_em)}</div>
+          )}
+        </div>
+      )}
+
+      <div className="text-sm space-y-1">
+        <div><span className="text-[#64748b]">Título:</span> <strong>{ticket.titulo || "—"}</strong></div>
+        <div><span className="text-[#64748b]">Assunto:</span> {ticket.assunto || "—"}</div>
+      </div>
+
+      <div>
+        <div className="text-sm font-medium text-[#0f172a] mb-1">Descrição</div>
+        <div className="rounded-lg border border-[#e2e8f0] bg-[#f8fafc] px-3 py-2 text-sm text-[#334155] whitespace-pre-wrap break-words max-h-64 overflow-y-auto">
+          {ticket.descricao || "—"}
+        </div>
+      </div>
+
+      <div>
+        <div className="text-sm font-medium text-[#0f172a] mb-1 flex items-center gap-1">
+          <Paperclip className="w-4 h-4" /> Anexos ({anexos.length})
+        </div>
+        {anexos.length === 0 ? (
+          <div className="text-sm text-[#94a3b8]">Nenhum arquivo encaminhado.</div>
+        ) : (
+          <ul className="space-y-2">
+            {anexos.map((anexo, idx) => (
+              <li key={`${anexo.arquivo || anexo.nome}-${idx}`} className="flex items-center gap-3 rounded-lg border border-[#e2e8f0] px-3 py-2">
+                {ehImagem(anexo) ? (
+                  <a href={anexoHref(ticket.id_ticket_suporte, idx)} target="_blank" rel="noopener noreferrer">
+                    <img
+                      src={anexoHref(ticket.id_ticket_suporte, idx)}
+                      alt={anexo.nome}
+                      className="w-12 h-12 object-cover rounded border border-[#e2e8f0]"
+                      loading="lazy"
+                    />
+                  </a>
+                ) : (
+                  <FileText className="w-6 h-6 text-[#64748b] shrink-0" />
+                )}
+                <div className="min-w-0 flex-1">
+                  <div className="text-sm text-[#0f172a] truncate" title={anexo.nome}>{anexo.nome}</div>
+                  {anexo.tamanho != null && <div className="text-xs text-[#94a3b8]">{formatarTamanho(anexo.tamanho)}</div>}
+                </div>
+                <a
+                  href={anexoHref(ticket.id_ticket_suporte, idx)}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="px-2 py-1 rounded text-xs flex items-center gap-1 bg-[#eff6ff] text-[#2F6FED] hover:bg-[#dbeafe]"
+                  title="Abrir arquivo"
+                >
+                  <ExternalLink className="w-3 h-3" /> Abrir
+                </a>
+                <a
+                  href={anexoHref(ticket.id_ticket_suporte, idx, true)}
+                  className="px-2 py-1 rounded text-xs flex items-center gap-1 bg-[#f1f5f9] text-[#475569] hover:bg-[#e2e8f0]"
+                  title="Baixar arquivo"
+                >
+                  <Download className="w-3 h-3" /> Baixar
+                </a>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+
+      {!compacto && (
+        <div>
+          <div className="text-sm font-medium text-[#0f172a] mb-1">Observação SalesOps</div>
+          <div className="text-sm text-[#334155] whitespace-pre-wrap break-words">{ticket.observacao_sales_ops || "—"}</div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ReporteDetalhesModal({
+  ticket,
+  onClose,
+  onEditar,
+}: {
+  ticket: TicketSuporte | null;
+  onClose: () => void;
+  onEditar: (ticket: TicketSuporte) => void;
+}) {
+  if (!ticket) return null;
+  return (
+    <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4" onClick={onClose}>
+      <div className="bg-white rounded-xl shadow-2xl w-full max-w-3xl p-6 max-h-[90vh] overflow-y-auto" onClick={(e) => e.stopPropagation()}>
+        <div className="flex justify-between items-center mb-4">
+          <h3 className="text-lg font-bold text-[#0f172a]">Reporte #{ticket.id_ticket_suporte}</h3>
+          <button onClick={onClose} className="text-gray-500 hover:text-gray-700">
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+        <ReporteDetalhesConteudo ticket={ticket} />
+        <div className="flex justify-end gap-3 mt-6">
+          <button type="button" onClick={onClose} className="px-4 py-2 border border-[#e2e8f0] rounded-lg text-sm font-medium text-[#475569] hover:bg-[#f1f5f9]">
+            Fechar
+          </button>
+          <button
+            type="button"
+            onClick={() => onEditar(ticket)}
+            className="px-4 py-2 bg-[#2F6FED] text-white rounded-lg text-sm font-medium flex items-center gap-2 hover:bg-[#2F6FED]/90"
+          >
+            <Edit2 className="w-4 h-4" /> Editar
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
 // =====================================================================
 // CoordenadorTab — Visão em Kanban (Coordenador · Bloqueado · Concluído)
 // =====================================================================
