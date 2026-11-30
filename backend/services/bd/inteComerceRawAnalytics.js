@@ -57,8 +57,8 @@ const PLACEHOLDER_TEAM = '(SEM EQUIPE)';
 
 const PRODUCTION_MODES = new Set(['producao', 'producao-3-meses']);
 
-const HUBSPOT_MAX_ATTEMPTS = 3;
-const HUBSPOT_ATTEMPT_TIMEOUT_MS = 15_000;
+const HUBSPOT_MAX_ATTEMPTS = 2;
+const HUBSPOT_ATTEMPT_TIMEOUT_MS = 5000;
 
 const workMemMatch = /^(\d+)(kB|MB|GB)$/i.exec(WORK_MEM);
 const workMemBytes = workMemMatch
