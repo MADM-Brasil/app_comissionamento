@@ -2,20 +2,15 @@
 // ─────────────────────────────────────────────────────────────────────────────
 // Scheduler de warmup de cache.
 //
-// **NOVO PADRÃO (recomendado)**: registre `loader` como `() => loadX({ ...params,
-// forceRefresh: true, priority: 'low' })`. O próprio loader (via cacheFirst)
-// gerencia TTL/L1/L2 e refaz o pipeline. O warmup vira um "orquestrador"
-// puro — só agenda, timeout, backoff e observabilidade.
+// **NOVO**: suporta initialOffsetMs para espalhar o 1º run de cada job.
+// Sem isso, todos os jobs disparam juntos no initialDelayMs e saturam o
+// semáforo, causando a fila crescer sem parar.
 //
-// **LEGACY**: se você ainda tem um loader "cru" (que NÃO usa cacheFirst),
-// registre com `cacheMode: 'cacheRefresh'` para que o warmup envolva com
-// `cacheRefresh(job.key, job.loader, { ttlMs, staleMs })` como antes.
-//
-// ── Variáveis de ambiente (todas opcionais) ─────────────────────────────────
-//   WARMUP_DISABLED=true             — desliga o scheduler por completo
+// ── Env vars ────────────────────────────────────────────────────────────────
+//   WARMUP_DISABLED=true             — desliga por completo
 //   WARMUP_MAX_CONCURRENT=N          — slots globais (default 5)
-//   WARMUP_TIMEOUT_MS=N              — timeout default por job (default 60000)
-//   WARMUP_INITIAL_DELAY_MS=N        — delay inicial antes do 1º ciclo (default 2000)
+//   WARMUP_TIMEOUT_MS=N              — timeout por job (default 60000)
+//   WARMUP_INITIAL_DELAY_MS=N        — delay inicial antes do 1º run (default 2000)
 //   WARMUP_INITIAL_DELAY_JITTER_MS=N — jitter do delay inicial (default 1000)
 //   WARMUP_QUEUE_WARN_THRESHOLD=N    — log se a fila passar de N (default 10)
 // ─────────────────────────────────────────────────────────────────────────────
@@ -32,7 +27,7 @@ const NUM = (name, def) => {
 const GLOBAL = {
   initialDelayMs:       NUM('WARMUP_INITIAL_DELAY_MS', 2_000),
   initialDelayJitterMs: NUM('WARMUP_INITIAL_DELAY_JITTER_MS', 1_000),
-  intervalJitterPct:    0.10,
+  intervalJitterPct:    0.20,   // ← era 0.10; aumentado para reduzir sincronização
   jobTimeoutMs:         NUM('WARMUP_TIMEOUT_MS', 60_000),
   maxConcurrent:        Math.max(1, NUM('WARMUP_MAX_CONCURRENT', 5)),
   maxBackoffMultiplier: 10,
@@ -52,28 +47,31 @@ if (DISABLED) {
   console.warn('[warmup] ⚠️ WARMUP_DISABLED=true — scheduler ficará inativo');
 }
 
-// ── Semáforo global ──────────────────────────────────────────────────────────
 async function acquireSlot() {
   if (globalRunning < GLOBAL.maxConcurrent) {
     globalRunning++;
     return;
   }
   if (slotQueue.length >= GLOBAL.queueWarnThreshold) {
-    console.warn(
-      `[warmup] fila de slots saturada: ${slotQueue.length} esperando ` +
-      `(maxConcurrent=${GLOBAL.maxConcurrent}). Considere reduzir intervalMs ` +
-      `ou desabilitar grupos via WARMUP_* env.`,
-    );
+    // Throttle do log para 1×/5s (evita spam como no incidente)
+    const now = Date.now();
+    if (!acquireSlot._lastWarn || now - acquireSlot._lastWarn > 5_000) {
+      console.warn(
+        `[warmup] fila de slots saturada: ${slotQueue.length} esperando ` +
+        `(maxConcurrent=${GLOBAL.maxConcurrent}, running=${globalRunning})`
+      );
+      acquireSlot._lastWarn = now;
+    }
   }
   await new Promise(resolve => slotQueue.push(resolve));
 }
+
 function releaseSlot() {
   const next = slotQueue.shift();
   if (next) next();
   else globalRunning--;
 }
 
-// ── Timeout ──────────────────────────────────────────────────────────────────
 function withTimeout(promise, ms, label) {
   let timer;
   const timeout = new Promise((_, reject) => {
@@ -85,7 +83,6 @@ function withTimeout(promise, ms, label) {
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
-// ── Backoff ──────────────────────────────────────────────────────────────────
 function computeCurrentInterval(job) {
   if (job.consecutiveFailures === 0) return job.intervalMs;
   const multiplier = Math.min(job.consecutiveFailures, 5);
@@ -94,7 +91,6 @@ function computeCurrentInterval(job) {
   return Math.min(backoffMs, cap);
 }
 
-// ── Execução de um job ───────────────────────────────────────────────────────
 async function executeJob(job) {
   if (job.running) return;
   if (shuttingDown) return;
@@ -110,7 +106,7 @@ async function executeJob(job) {
           ttlMs: job.ttlMs ?? 60_000,
           staleMs: job.staleMs ?? 300_000,
         })
-      : job.loader(); // ← loader self-cached (forceRefresh+low já embutido)
+      : job.loader();
 
     await withTimeout(work, job.timeoutMs, `job=${job.name}`);
 
@@ -136,7 +132,6 @@ async function executeJob(job) {
   }
 }
 
-// ── Agendamento recursivo ────────────────────────────────────────────────────
 function scheduleNext(job) {
   if (shuttingDown) return;
   const base = computeCurrentInterval(job);
@@ -149,19 +144,11 @@ function scheduleNext(job) {
   timers.set(job.name, timer);
 }
 
-// ═════════════════════════════════════════════════════════════════════════════
-// API pública
-// ═════════════════════════════════════════════════════════════════════════════
-
 export function registerWarmup(name, cfg) {
-  // Kill switch: se desabilitado, ignora o registro silenciosamente.
-  // Isso permite que warmupSetup rode sem alterações mesmo com WARMUP_DISABLED=true.
   if (DISABLED) {
     console.log(`[warmup] ${name} não registrado (WARMUP_DISABLED=true)`);
     return;
   }
-  // Shutdown em andamento — registrar job agora criaria job zumbi
-  // (ficaria em `jobs` mas executeJob retorna cedo em shuttingDown).
   if (shuttingDown) {
     console.warn(`[warmup] ${name} ignorado: scheduler em shutdown`);
     return;
@@ -222,7 +209,16 @@ export function registerWarmup(name, cfg) {
 
   jobs.set(name, job);
 
-  const initialDelay = GLOBAL.initialDelayMs + Math.random() * GLOBAL.initialDelayJitterMs;
+  // ── INITIAL FIRING ────────────────────────────────────────────────────────
+  // `initialOffsetMs` (novo) permite que warmupSetup espalhe os primeiros
+  // runs ao longo do tempo. Sem isso, todos disparam no mesmo instante e
+  // saturam o semáforo — o slot é adquirido ANTES do loader, então o
+  // "delay de 30s dentro do loader" segura slot inutilmente.
+  const offset = Number.isFinite(cfg.initialOffsetMs) && cfg.initialOffsetMs > 0
+    ? cfg.initialOffsetMs
+    : 0;
+  const jitter = Math.random() * GLOBAL.initialDelayJitterMs;
+  const initialDelay = GLOBAL.initialDelayMs + offset + jitter;
   const timer = setTimeout(() => {
     executeJob(job).finally(() => scheduleNext(job));
   }, initialDelay);
@@ -275,7 +271,6 @@ export function getWarmupStatus() {
   return out;
 }
 
-/** Snapshot dos contadores internos do semáforo (para diagnóstico). */
 export function getWarmupRuntimeStats() {
   return {
     disabled: DISABLED,
