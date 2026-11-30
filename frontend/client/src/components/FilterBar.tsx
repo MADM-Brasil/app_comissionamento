@@ -498,7 +498,7 @@ export default function FilterBar({
     if (!selectedEquipe || selectedEquipe === 'todas') return;
 
     const config = findProdutoConfig(escopoData?.produtosPorEquipe, selectedEquipe);
-    if (!config) return;
+    if (!config) return; 
 
     if (!config.allowChange) {
       const defMasked = maskProduct(config.default);
@@ -515,9 +515,6 @@ export default function FilterBar({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedEquipe, escopoData, isReady, hasAppliedRestrictions]);
 
-  // ─── Apply inicial (uma única vez, depois das restrições) ──────────────
-  // Debounce de 100ms para deixar os effects de sincronização (produto,
-  // userTeam, unidade) assentarem antes de notificar o pai.
   useEffect(() => {
     if (!isReady || !hasAppliedRestrictions) return;
     if (initialNotifyDoneRef.current) return;

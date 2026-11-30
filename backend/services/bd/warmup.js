@@ -10,18 +10,37 @@
 // **LEGACY**: se você ainda tem um loader "cru" (que NÃO usa cacheFirst),
 // registre com `cacheMode: 'cacheRefresh'` para que o warmup envolva com
 // `cacheRefresh(job.key, job.loader, { ttlMs, staleMs })` como antes.
+//
+// ── Variáveis de ambiente (todas opcionais) ─────────────────────────────────
+//   WARMUP_DISABLED=true             — desliga o scheduler por completo
+//   WARMUP_MAX_CONCURRENT=N          — slots globais (default 5)
+//   WARMUP_TIMEOUT_MS=N              — timeout default por job (default 60000)
+//   WARMUP_INITIAL_DELAY_MS=N        — delay inicial antes do 1º ciclo (default 2000)
+//   WARMUP_INITIAL_DELAY_JITTER_MS=N — jitter do delay inicial (default 1000)
+//   WARMUP_QUEUE_WARN_THRESHOLD=N    — log se a fila passar de N (default 10)
 // ─────────────────────────────────────────────────────────────────────────────
 
 import { cacheRefresh } from './cacheFirst.js';
 
-const GLOBAL = {
-  initialDelayMs: 2_000,
-  initialDelayJitterMs: 1_000,
-  intervalJitterPct: 0.10,
-  jobTimeoutMs: 60_000,
-  maxConcurrent: 5,
-  maxBackoffMultiplier: 10,
+const NUM = (name, def) => {
+  const raw = process.env[name];
+  if (raw == null || raw === '') return def;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? n : def;
 };
+
+const GLOBAL = {
+  initialDelayMs:       NUM('WARMUP_INITIAL_DELAY_MS', 2_000),
+  initialDelayJitterMs: NUM('WARMUP_INITIAL_DELAY_JITTER_MS', 1_000),
+  intervalJitterPct:    0.10,
+  jobTimeoutMs:         NUM('WARMUP_TIMEOUT_MS', 60_000),
+  maxConcurrent:        Math.max(1, NUM('WARMUP_MAX_CONCURRENT', 5)),
+  maxBackoffMultiplier: 10,
+  queueWarnThreshold:   NUM('WARMUP_QUEUE_WARN_THRESHOLD', 10),
+};
+
+const DISABLED = String(process.env.WARMUP_DISABLED ?? '').trim().toLowerCase() === 'true'
+              || process.env.WARMUP_DISABLED === '1';
 
 const jobs = new Map();
 const timers = new Map();
@@ -29,11 +48,22 @@ const slotQueue = [];
 let globalRunning = 0;
 let shuttingDown = false;
 
+if (DISABLED) {
+  console.warn('[warmup] ⚠️ WARMUP_DISABLED=true — scheduler ficará inativo');
+}
+
 // ── Semáforo global ──────────────────────────────────────────────────────────
 async function acquireSlot() {
   if (globalRunning < GLOBAL.maxConcurrent) {
     globalRunning++;
     return;
+  }
+  if (slotQueue.length >= GLOBAL.queueWarnThreshold) {
+    console.warn(
+      `[warmup] fila de slots saturada: ${slotQueue.length} esperando ` +
+      `(maxConcurrent=${GLOBAL.maxConcurrent}). Considere reduzir intervalMs ` +
+      `ou desabilitar grupos via WARMUP_* env.`,
+    );
   }
   await new Promise(resolve => slotQueue.push(resolve));
 }
@@ -123,41 +153,20 @@ function scheduleNext(job) {
 // API pública
 // ═════════════════════════════════════════════════════════════════════════════
 
-/**
- * Registra um job.
- *
- * Novo padrão (loaders self-cached):
- *   registerWarmup('emitidos:prod', {
- *     key: 'emitidos:prod',           // label de observabilidade
- *     loader: () => loadEmitidos({
- *       start, end, equipe, produto, mode: 'producao',
- *       forceRefresh: true, priority: 'low',
- *     }),
- *     intervalMs: 120_000,
- *   });
- *
- * Legacy (loader cru, sem cacheFirst interno):
- *   registerWarmup('raw', {
- *     key: 'raw:...',
- *     loader: () => db.query(sql),
- *     ttlMs: 60_000, staleMs: 300_000,
- *     intervalMs: 60_000,
- *     cacheMode: 'cacheRefresh',
- *   });
- *
- * @param {string} name
- * @param {{
- *   key: string,
- *   loader: () => Promise<any>,
- *   intervalMs: number,
- *   timeoutMs?: number,
- *   enabled?: boolean,
- *   cacheMode?: 'loader' | 'cacheRefresh',   // default: 'loader'
- *   ttlMs?: number,                          // obrigatório só em 'cacheRefresh'
- *   staleMs?: number,                        // idem
- * }} cfg
- */
 export function registerWarmup(name, cfg) {
+  // Kill switch: se desabilitado, ignora o registro silenciosamente.
+  // Isso permite que warmupSetup rode sem alterações mesmo com WARMUP_DISABLED=true.
+  if (DISABLED) {
+    console.log(`[warmup] ${name} não registrado (WARMUP_DISABLED=true)`);
+    return;
+  }
+  // Shutdown em andamento — registrar job agora criaria job zumbi
+  // (ficaria em `jobs` mas executeJob retorna cedo em shuttingDown).
+  if (shuttingDown) {
+    console.warn(`[warmup] ${name} ignorado: scheduler em shutdown`);
+    return;
+  }
+
   if (typeof name !== 'string' || !name) {
     throw new Error('[warmup] name deve ser uma string não-vazia');
   }
@@ -224,6 +233,7 @@ export function registerWarmup(name, cfg) {
 export async function runWarmupNow(name) {
   const job = jobs.get(name);
   if (!job) throw new Error(`[warmup] job desconhecido: ${name}`);
+  if (shuttingDown) throw new Error(`[warmup] scheduler em shutdown — ${name} não executado`);
   await executeJob(job);
 }
 
@@ -263,6 +273,25 @@ export function getWarmupStatus() {
   const order = { failing: 0, degraded: 1, running: 2, idle: 3, healthy: 4 };
   out.sort((a, b) => (order[a.health] ?? 9) - (order[b.health] ?? 9));
   return out;
+}
+
+/** Snapshot dos contadores internos do semáforo (para diagnóstico). */
+export function getWarmupRuntimeStats() {
+  return {
+    disabled: DISABLED,
+    shuttingDown,
+    maxConcurrent: GLOBAL.maxConcurrent,
+    running: globalRunning,
+    queued: slotQueue.length,
+    jobs: jobs.size,
+    timers: timers.size,
+    env: {
+      initialDelayMs:       GLOBAL.initialDelayMs,
+      initialDelayJitterMs: GLOBAL.initialDelayJitterMs,
+      jobTimeoutMs:         GLOBAL.jobTimeoutMs,
+      queueWarnThreshold:   GLOBAL.queueWarnThreshold,
+    },
+  };
 }
 
 export async function stopAllWarmup({ drainMs = 5_000 } = {}) {

@@ -35,7 +35,7 @@ function acquire(lane) {
       const i = lane.waiters.indexOf(entry);
       if (i >= 0) lane.waiters.splice(i, 1);
       reject(Object.assign(
-        new Error(`[analytics] timeout na fila (${QUEUE_WAIT_MS}ms)`),
+        new Error(`[analytics] timeout na fila (${QUEUE_WAIT_MS}ms)`), 
         { code: 'ANALYTICS_QUEUE_TIMEOUT' },
       ));
     }, QUEUE_WAIT_MS);
@@ -53,8 +53,6 @@ function release(lane) {
  * @param {string} text
  * @param {any[]} params
  * @param {'high'|'low'} [priority='high']
- *   high → telas ativas (dashboard, colaboradores)
- *   low  → warmup, comissões, geração de relatório, backfill
  */
 export async function analyticsQuery(text, params, priority = 'high') {
   const lane = priority === 'low' ? LOW : HIGH;

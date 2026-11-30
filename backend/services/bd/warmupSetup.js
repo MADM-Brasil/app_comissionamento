@@ -1,5 +1,27 @@
 // backend/services/bd/warmupSetup.js
 // ─────────────────────────────────────────────────────────────────────────────
+//
+// NOTAS DE CORREÇÃO:
+//   1. Keys agora usam metricCacheKey() em TODOS os builders. Antes, os
+//      builders de leads/ligacoes/leads-stages geravam formato legado
+//      (ex: "leads-recebidos:gran:...") que NUNCA batia com o que
+//      loadLeadsRecebidosGran / loadLigacoes etc. escrevem internamente
+//      (metricCacheKey → "v3:leads-recebidos-gran:...").
+//   2. Throttling no boot: 40 jobs disparavam JUNTOS em t=0, saturando o
+//      pool analytics (max=30) e causando ANALYTICS_OVERLOAD em cadeia
+//      (visto como "[cacheFirst] refresh bg adiado 60s por sobrecarga").
+//      Fix: delay inicial + semáforo de concorrência.
+//   3. WARMUP_ENABLED (master switch) para desligar tudo em dev.
+//   4. Validator simplificado: em vez de comparar contra regex hardcoded
+//      (que ficava stale quando metricCacheKey mudava de versão), compara
+//      prefixo genérico v\d+:tipo.
+//
+// IMPORTANTE: o loader wrapped abaixo AGUARDA o delay inicial antes de
+// chamar o loader real. Se registerWarmup() awaita o loader DURANTE o
+// registro (não deveria — deve agendar), o boot trava por 30s. Se vir
+// "boot congelado" após este patch, verifique warmup.js.
+//
+// ═════════════════════════════════════════════════════════════════════════════
 
 import { registerWarmup } from './warmup.js';
 import {
@@ -26,47 +48,119 @@ const ENV_ENABLED = (name, def) => {
   return def;
 };
 
+const ENV_NUM = (name, def, min, max) => {
+  const raw = Number(process.env[name]);
+  if (!Number.isFinite(raw)) return def;
+  return Math.min(Math.max(raw, min), max);
+};
+
 const CONFIG = {
+  // ── Master switch ─────────────────────────────────────────────────────────
+  // false em dev é ALTAMENTE recomendado (elimina ruído de overload).
+  enabled: ENV_ENABLED('WARMUP_ENABLED', true),
+
   // ── Grupos de warmup ──────────────────────────────────────────────────────
   enableMainMetrics: ENV_ENABLED('WARMUP_MAIN_METRICS', true),   // 35 jobs
   enableLeads:       ENV_ENABLED('WARMUP_LEADS', true),          // 3 jobs
   enableLigacoes:    ENV_ENABLED('WARMUP_LIGACOES', true),       // 2 jobs
   enableLeadsStages: ENV_ENABLED('WARMUP_LEADS_STAGES', false),  // 2 jobs (opt-in)
 
+  // ── Throttling ────────────────────────────────────────────────────────────
+  // Delay antes do PRIMEIRO run de qualquer job (só no boot — rotação da
+  // meia-noite não espera). Dá tempo ao pool analytics (max=30) e ao boot
+  // do app estabilizarem antes do warmup competir por recursos.
+  startDelayMs: ENV_NUM('WARMUP_START_DELAY_MS', 30_000, 0, 300_000),
+
+  // Máximo de loaders concorrentes. 3 é ~10% do pool analytics (max=30),
+  // deixando 27 slots para requests de usuário.
+  maxConcurrent: ENV_NUM('WARMUP_MAX_CONCURRENT', 3, 1, 20),
+
   // ── Filtros warmados (extensível) ─────────────────────────────────────────
-  // Se log mostrar que os usuários filtram por equipe frequentemente, adicione
-  // nomes reais aqui. Cada item multiplica o número de jobs.
-  // Ex.: ['todas', 'Equipe A', 'Equipe B'] → 3× mais jobs.
   EQUIPES:  ['todas'],
   PRODUTOS: ['Todos'],
 
   // ── Granularidades a warmar ───────────────────────────────────────────────
-  // 'none'  → agregado por colaborador (Home, Visão Geral)
-  // 'daily' → série diária (Analytics, Funil, gráficos)
-  // Não warmamos 'weekly' / 'monthly' por padrão — se a Analytics usar muito,
-  // adicione aqui.
   GRANULARITIES: ['none', 'daily'],
 };
 
 // ═════════════════════════════════════════════════════════════════════════════
-// KEY BUILDERS espelhando routes/metrics.js
-// ─────────────────────────────────────────────────────────────────────────────
-// ⚠️ Estes formatos DEVEM casar com metrics.js. Se mudar um, mude o outro.
+// KEY BUILDERS — todos via metricCacheKey() para casar com o que cada loader
+// escreve internamente. NUNCA monte string manual aqui: se divergir, o
+// warmup escreve num key que ninguém lê.
 // ═════════════════════════════════════════════════════════════════════════════
 
 const routeKeyBuilders = {
   leadsRecebidosGran: ({ start, end, equipe, produto, granularity }) =>
-    `leads-recebidos:gran:${start}:${end}:${equipe || 'todas'}:${produto || 'Todos'}:${granularity}`,
+    metricCacheKey('leads-recebidos-gran', { start, end, equipe, produto, granularity }),
 
   leadsRecebidosAgg: ({ start, end, equipe, produto }) =>
-    `leads-recebidos:agg:${start}:${end}:${equipe || 'todas'}:${produto || 'Todos'}`,
+    metricCacheKey('leads-recebidos-agg', { start, end, equipe, produto }),
 
   ligacoes: ({ start, end, granularity }) =>
-    `ligacoes:${start}:${end}:${granularity || 'none'}`,
+    metricCacheKey('ligacoes', { start, end, granularity }),
 
   leadsStages: ({ start, end, equipe, produto }) =>
-    `leads-stages:${start}:${end}:${equipe || 'todas'}:${produto || 'Todos'}`,
+    metricCacheKey('leads-stages', { start, end, equipe, produto }),
 };
+
+// ═════════════════════════════════════════════════════════════════════════════
+// THROTTLING (semáforo + delay inicial)
+// ═════════════════════════════════════════════════════════════════════════════
+
+// Timestamp antes do qual nenhum job pode rodar (só no boot; rotações
+// subsequentes usam Date.now() imediato).
+let WARMUP_START_AT = 0;
+let _bootDone = false;
+
+// Semáforo de concorrência
+let _activeLoaders = 0;
+const _loaderQueue = [];
+
+function _acquireSlot() {
+  if (_activeLoaders < CONFIG.maxConcurrent) {
+    _activeLoaders++;
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => _loaderQueue.push(resolve));
+}
+
+function _releaseSlot() {
+  _activeLoaders--;
+  const next = _loaderQueue.shift();
+  if (next) {
+    _activeLoaders++;
+    next();
+  }
+}
+
+/**
+ * Envolve um loader para respeitar:
+ *   • Delay inicial (WARMUP_START_DELAY_MS) — só no primeiro run de cada job
+ *   • Semáforo de concorrência — sempre
+ *
+ * Por que delay só no primeiro run? Em runs subsequentes o scheduler do
+ * warmup.js dispara a cada `intervalMs`, que já passou do delay inicial.
+ * Se o delay fosse aplicado sempre, o loader esperaria 30s TODO ciclo,
+ * atrasando refreshes e potencialmente estourando o `intervalMs`.
+ */
+function wrapLoaderWithThrottle(loader) {
+  let isFirstRun = true;
+  return async (...args) => {
+    if (isFirstRun) {
+      isFirstRun = false;
+      const wait = WARMUP_START_AT - Date.now();
+      if (wait > 0) {
+        await new Promise((r) => setTimeout(r, wait));
+      }
+    }
+    await _acquireSlot();
+    try {
+      return await loader(...args);
+    } finally {
+      _releaseSlot();
+    }
+  };
+}
 
 // ═════════════════════════════════════════════════════════════════════════════
 // CÁLCULO DE PERÍODOS
@@ -81,21 +175,17 @@ function computePeriods(reference = new Date()) {
   const m = reference.getMonth();
   const d = reference.getDate();
 
-  // today: [00:00 de hoje, 00:00 de amanhã)
   const todayStart = new Date(y, m, d);
   const todayEnd = new Date(y, m, d + 1);
 
-  // currentWeek: [segunda desta semana, segunda da semana seguinte)
-  const dow = reference.getDay(); // 0=dom, 1=seg...
+  const dow = reference.getDay();
   const offsetToMonday = dow === 0 ? -6 : 1 - dow;
   const currentWeekStart = new Date(y, m, d + offsetToMonday);
   const currentWeekEnd = new Date(y, m, d + offsetToMonday + 7);
 
-  // currentMonth: [1º deste mês, 1º do próximo)
   const currentMonthStart = new Date(y, m, 1);
   const currentMonthEnd = new Date(y, m + 1, 1);
 
-  // previousMonth: [1º do mês passado, 1º deste mês)
   const previousMonthStart = new Date(y, m - 1, 1);
   const previousMonthEnd = new Date(y, m, 1);
 
@@ -103,7 +193,7 @@ function computePeriods(reference = new Date()) {
     today: {
       start: toISODate(todayStart),
       end: toISODate(todayEnd),
-      granularities: ['none'],                 // daily de 1 dia é redundante
+      granularities: ['none'],
       ttlMs: 90_000,
       intervalMs: 60_000,
     },
@@ -125,7 +215,7 @@ function computePeriods(reference = new Date()) {
       start: toISODate(previousMonthStart),
       end: toISODate(previousMonthEnd),
       granularities: ['none', 'daily'],
-      ttlMs: 1_800_000,                        // 30min — mês fechado, muda pouco
+      ttlMs: 1_800_000,
       intervalMs: 1_800_000,
     },
   };
@@ -143,6 +233,14 @@ function periodSignature(periods) {
 // ═════════════════════════════════════════════════════════════════════════════
 
 function registerMainMetricsJob({ tipo, loader, period, granularity, equipe, produto }) {
+  // IMPORTANTE: routes/metrics.js deve estar passando `equipe: undefined` /
+  // `produto: undefined` / `granularity: undefined` quando o usuário NÃO
+  // filtra (ou filtrando por 'todas'/'Todos'/'none' ANTES de chamar o loader).
+  // Se a rota passar `equipe: 'todas'` como string, metricCacheKey gera
+  // `equipe=todas` e esta key do warmup NÃO vai bater.
+  //
+  // Verificação: após boot, `GET /api/metrics/emitidos` (sem filtros) deve
+  // retornar `X-Cache: HIT` (ou `STALE`), nunca `MISS`.
   const params = {
     start: period.start,
     end: period.end,
@@ -152,15 +250,18 @@ function registerMainMetricsJob({ tipo, loader, period, granularity, equipe, pro
   };
   const key = metricCacheKey(tipo, params);
   const name = `${tipo}:${equipe}:${produto}:${granularity}:${period.start}`;
+
+  const baseLoader = () => loader({
+    start: period.start,
+    end: period.end,
+    equipe: params.equipe,
+    produto: params.produto,
+    granularity: params.granularity,
+  });
+
   registerWarmup(name, {
     key,
-    loader: () => loader({
-      start: period.start,
-      end: period.end,
-      equipe: params.equipe,
-      produto: params.produto,
-      granularity: params.granularity,
-    }),
+    loader: wrapLoaderWithThrottle(baseLoader),
     ttlMs: period.ttlMs,
     staleMs: period.ttlMs * 5,
     intervalMs: period.intervalMs,
@@ -171,7 +272,7 @@ function registerMainMetricsJob({ tipo, loader, period, granularity, equipe, pro
 function registerSimpleJob({ name, key, loader, ttlMs, intervalMs }) {
   registerWarmup(name, {
     key,
-    loader,
+    loader: wrapLoaderWithThrottle(loader),
     ttlMs,
     staleMs: ttlMs * 5,
     intervalMs,
@@ -180,56 +281,45 @@ function registerSimpleJob({ name, key, loader, ttlMs, intervalMs }) {
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
-// VALIDAÇÃO (detecta divergência entre warmupSetup e metrics.js)
+// VALIDAÇÃO (sanity check do formato de key)
 // ─────────────────────────────────────────────────────────────────────────────
-// Roda no boot. Se alguma key não bater com o formato esperado, loga AVISO.
-// Não bloqueia o boot — só avisa cedo para você não descobrir depois de horas.
+// Compara o output de metricCacheKey() contra formato genérico v\d+:tipo:.
+// NÃO tenta validar contra routes/metrics.js — essa validação só é possível
+// com teste de integração real (enviar request e verificar X-Cache: HIT).
 // ═════════════════════════════════════════════════════════════════════════════
 
-function validateWarmupKeysAgainstRoutes() {
+function validateWarmupKeys() {
   const fakePeriod = { start: '2026-01-01', end: '2026-02-01' };
   const checks = [
-    {
-      name: 'metricCacheKey(emitidos)',
-      produced: metricCacheKey('emitidos', { start: fakePeriod.start, end: fakePeriod.end }),
-      expected: /^v2:emitidos:end=2026-02-01:start=2026-01-01$/,
-    },
-    {
-      name: 'leadsRecebidosGran',
-      produced: routeKeyBuilders.leadsRecebidosGran({ ...fakePeriod, equipe: 'todas', produto: 'Todos', granularity: 'daily' }),
-      expected: /^leads-recebidos:gran:2026-01-01:2026-02-01:todas:Todos:daily$/,
-    },
-    {
-      name: 'leadsRecebidosAgg',
-      produced: routeKeyBuilders.leadsRecebidosAgg({ ...fakePeriod, equipe: 'todas', produto: 'Todos' }),
-      expected: /^leads-recebidos:agg:2026-01-01:2026-02-01:todas:Todos$/,
-    },
-    {
-      name: 'ligacoes',
-      produced: routeKeyBuilders.ligacoes({ ...fakePeriod, granularity: 'none' }),
-      expected: /^ligacoes:2026-01-01:2026-02-01:none$/,
-    },
-    {
-      name: 'leadsStages',
-      produced: routeKeyBuilders.leadsStages({ ...fakePeriod, equipe: 'todas', produto: 'Todos' }),
-      expected: /^leads-stages:2026-01-01:2026-02-01:todas:Todos$/,
-    },
+    ['metricCacheKey(emitidos)',
+      metricCacheKey('emitidos', fakePeriod),
+      /^v\d+:emitidos:/],
+    ['metricCacheKey(leads-recebidos-gran)',
+      metricCacheKey('leads-recebidos-gran', { ...fakePeriod, granularity: 'daily' }),
+      /^v\d+:leads-recebidos-gran:/],
+    ['metricCacheKey(ligacoes)',
+      metricCacheKey('ligacoes', fakePeriod),
+      /^v\d+:ligacoes:/],
+    ['routeKeyBuilders.leadsRecebidosGran',
+      routeKeyBuilders.leadsRecebidosGran({ ...fakePeriod, equipe: 'todas', produto: 'Todos', granularity: 'daily' }),
+      /^v\d+:leads-recebidos-gran:/],
   ];
 
   let failures = 0;
-  for (const check of checks) {
-    if (!check.expected.test(check.produced)) {
-      console.error(`[warmupSetup] ⚠️ key divergente em ${check.name}: "${check.produced}"`);
+  for (const [name, produced, expected] of checks) {
+    if (!expected.test(produced)) {
+      console.error(`[warmupSetup] ⚠️ formato inesperado em ${name}: "${produced}"`);
       failures++;
     }
   }
+
   if (failures > 0) {
     console.error(
-      `[warmupSetup] ⚠️ ${failures} key(s) divergentes. Compare os builders deste arquivo ` +
-      `com os de routes/metrics.js. O warmup NÃO vai acertar o cache enquanto isso.`
+      `[warmupSetup] ⚠️ ${failures} key(s) em formato inesperado. ` +
+      `Verifique se metricCacheKey() foi alterado (ex: bump de schema).`
     );
   } else {
-    console.log('[warmupSetup] ✅ todos os key builders estão consistentes');
+    console.log('[warmupSetup] ✅ key builders consistentes com metricCacheKey');
   }
 }
 
@@ -242,24 +332,31 @@ let lastPeriodSignature = null;
 /**
  * Registra (ou re-registra) todos os jobs de warmup.
  *
- * Idempotente: chamar de novo substitui os jobs existentes (registerWarmup
- * cancela o timer antigo e cria um novo). Chame no boot e, opcionalmente,
- * à meia-noite para "rotacionar" o período.
- *
- * @param {{ silent?: boolean }} [opts]
+ * @param {{ silent?: boolean, force?: boolean }} [opts]
+ * @returns {number} quantidade de jobs registrados
  */
-export function setupWarmups({ silent = false } = {}) {
+export function setupWarmups({ silent = false, force = false } = {}) {
+  if (!CONFIG.enabled && !force) {
+    if (!silent) {
+      console.log('[warmupSetup] ⏸️ desabilitado (WARMUP_ENABLED=false)');
+    }
+    return 0;
+  }
+
+  // Delay só no boot. Rotações de período (meia-noite) não esperam — o pool
+  // já está aquecido e a carga do horário é menor.
+  if (!_bootDone) {
+    WARMUP_START_AT = Date.now() + CONFIG.startDelayMs;
+    _bootDone = true;
+  } else {
+    WARMUP_START_AT = Date.now();
+  }
+
   const periods = computePeriods();
   const sig = periodSignature(periods);
-
-  if (sig === lastPeriodSignature && silent === false) {
-    // Setup idempotente: se já rodamos com o mesmo período e não foi silent,
-    // ainda assim re-registra (pode ser chamado para forçar reconfig).
-    // Não pulamos.
-  }
   lastPeriodSignature = sig;
 
-  validateWarmupKeysAgainstRoutes();
+  validateWarmupKeys();
 
   const registered = [];
   let skipped = 0;
@@ -275,7 +372,7 @@ export function setupWarmups({ silent = false } = {}) {
 
   if (CONFIG.enableMainMetrics) {
     for (const [tipo, loader] of Object.entries(mainLoaders)) {
-      for (const [periodName, period] of Object.entries(periods)) {
+      for (const [, period] of Object.entries(periods)) {
         for (const granularity of period.granularities) {
           if (!CONFIG.GRANULARITIES.includes(granularity)) { skipped++; continue; }
           for (const equipe of CONFIG.EQUIPES) {
@@ -297,7 +394,6 @@ export function setupWarmups({ silent = false } = {}) {
     for (const period of [currentWeek, currentMonth]) {
       for (const equipe of CONFIG.EQUIPES) {
         for (const produto of CONFIG.PRODUTOS) {
-          // série diária
           const granularity = 'daily';
           const nameGran = `leads-recebidos:gran:${equipe}:${produto}:${period.start}`;
           registerSimpleJob({
@@ -313,7 +409,6 @@ export function setupWarmups({ silent = false } = {}) {
           });
           registered.push(nameGran);
 
-          // agregado (só no mês atual, cobre Home)
           if (period === currentMonth) {
             const nameAgg = `leads-recebidos:agg:${equipe}:${produto}:${period.start}`;
             registerSimpleJob({
@@ -380,12 +475,16 @@ export function setupWarmups({ silent = false } = {}) {
   }
 
   if (!silent) {
+    const startIn = Math.max(0, WARMUP_START_AT - Date.now());
     console.log(
       `[warmupSetup] ✅ ${registered.length} jobs registrados ` +
       `(${skipped} ignorados por filtro) | período=${sig}`
     );
+    console.log(
+      `[warmupSetup] ⏱️ primeiro run em ${Math.round(startIn / 1000)}s, ` +
+      `concorrência máxima=${CONFIG.maxConcurrent}`
+    );
 
-    // Distribuição por tipo (útil para validar que os grupos corretos estão ativos)
     const byGroup = {};
     for (const name of registered) {
       const group = name.split(':')[0];
@@ -393,7 +492,6 @@ export function setupWarmups({ silent = false } = {}) {
     }
     console.log('[warmupSetup] distribuição:', byGroup);
 
-    // Guardrail de carga
     const MAX_JOBS = 80;
     if (registered.length > MAX_JOBS) {
       console.warn(
@@ -404,18 +502,12 @@ export function setupWarmups({ silent = false } = {}) {
     }
   }
 
-  // Agenda próxima rotação (00:01 do dia seguinte)
   schedulePeriodRotation();
-
   return registered.length;
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
 // ROTAÇÃO DE PERÍODO
-// ─────────────────────────────────────────────────────────────────────────────
-// À meia-noite, "today" muda, "currentWeek" pode mudar, "currentMonth" pode
-// mudar. Sem rotação, os jobs continuariam escrevendo no período antigo,
-// enquanto o frontend pede o novo → cache miss em toda troca de filtro.
 // ═════════════════════════════════════════════════════════════════════════════
 
 let periodRotationTimer = null;
@@ -440,9 +532,6 @@ function schedulePeriodRotation() {
   if (periodRotationTimer.unref) periodRotationTimer.unref();
 }
 
-/**
- * Cancela a rotação de período (chamado no shutdown gracioso).
- */
 export function stopPeriodRotation() {
   if (periodRotationTimer) {
     clearTimeout(periodRotationTimer);

@@ -7,7 +7,7 @@ import { cacheFirst, cacheRefresh } from './cacheFirst.js';
 
 // ═════════════════════════════════════════════════════════════════════════════
 // TTLs DE CACHE (explícitos por loader; NÃO alteram o default global)
-// ─────────────────────────────────────────────────────────────────────────────
+// ═════════════════════════════════════════════════════════════════════════════
 // Calibragem seguiu o plano:
 //   • dashboard "quente"          → 3min fresco / 15min stale
 //   • loaders de leads/stages     → 2min / 10min
@@ -58,6 +58,7 @@ const PRODUCT_VARIANTS = {
 
 const EXCLUDED_PROD_PRODUCTS_SQL = `('QUINQUENIO', 'QUINQUÊNIO')`;
 
+// ← lookup normalizado (resolve Quinquenio / Quinquênio / QUINQUENIO etc.)
 function buildProdutoClause(produto, columnExpr, startIdx, { excludeQuinquenio = false } = {}) {
   const produtoNorm = normalize(String(produto ?? ''));
   if (!produtoNorm || ['todos', 'todas', 'all', 'geral'].includes(produtoNorm)) {
@@ -70,7 +71,8 @@ function buildProdutoClause(produto, columnExpr, startIdx, { excludeQuinquenio =
     }
     return { clause: '', params: [], nextIdx: startIdx };
   }
-  const variants = PRODUCT_VARIANTS[produto];
+  const variants = Object.entries(PRODUCT_VARIANTS)
+    .find(([k]) => normalize(k) === produtoNorm)?.[1];
   const normalizedColumn = `LOWER(TRIM(${columnExpr}))`;
   if (variants) {
     const list = variants.map(v => v.trim().toLowerCase());
@@ -126,6 +128,8 @@ export async function resolveJuridicoEtapaLeadColumn() {
 // FILTRO SAFRA vs PRODUÇÃO
 // ═════════════════════════════════════════════════════════════════════════════
 
+// ← filtros de data sargáveis: SEM ::date na coluna. Semântica preservada:
+//   [ $1::date , $2::date ) — $2 continua exclusivo, como no original.
 function buildPeriodFilter(mode, aliasedColumns = {}) {
   const isSafra = String(mode || '').toLowerCase() === 'safra';
   const viewAlias = aliasedColumns.view || 'l';
@@ -135,8 +139,8 @@ function buildPeriodFilter(mode, aliasedColumns = {}) {
     return {
       isSafra: true,
       joinClause: `INNER JOIN core.deals ${dealAlias} ON ${dealAlias}.deal_id = ${viewAlias}.deal_id`,
-      whereClause: `${dealAlias}.created_at::date >= $1::date
-        AND ${dealAlias}.created_at::date <  $2::date
+      whereClause: `${dealAlias}.created_at >= $1::date
+        AND ${dealAlias}.created_at <  $2::date
         AND ${dealAlias}.is_deleted IS NOT TRUE`,
       dateColumn: `${dealAlias}.created_at`,
       needsAtTimeZone: false,
@@ -146,8 +150,8 @@ function buildPeriodFilter(mode, aliasedColumns = {}) {
   return {
     isSafra: false,
     joinClause: '',
-    whereClause: `${viewAlias}.data_ganho::date >= $1::date
-      AND ${viewAlias}.data_ganho::date < $2::date`,
+    whereClause: `${viewAlias}.data_ganho >= $1::date
+      AND ${viewAlias}.data_ganho <  $2::date`,
     dateColumn: `${viewAlias}.data_ganho`,
     needsAtTimeZone: false,
   };
@@ -242,23 +246,29 @@ export const QUALIFICATIONS = {
 };
 
 // ═════════════════════════════════════════════════════════════════════════════
-// CACHE KEY (agora com serialização determinística de arrays)
+// CACHE KEY (serialização determinística; produto/equipe normalizados)
 // ═════════════════════════════════════════════════════════════════════════════
 
+// ← normaliza produto/equipe para colapsar Quinquenio/Quinquênio, Equipe X/equipe x
+function cacheKeyValue(k, v) {
+  if ((k === 'produto' || k === 'equipe') && typeof v === 'string') {
+    return normalize(v);
+  }
+  return v;
+}
+
 export function metricCacheKey(tipo, params) {
-  // v2: invalida o cache antigo (que ainda excluía Quinquênio no filtro "Todos")
-  const parts = ['v2', tipo];
+  // v3: invalida caches anteriores (sem produto em /assinados, sem normalização)
+  const parts = ['v3', tipo];
   const keys = Object.keys(params || {}).sort();
   for (const k of keys) {
     const v = params[k];
     if (v === undefined || v === null || v === '') continue;
     if (Array.isArray(v)) {
-      // Ordena para que a mesma combinação em ordem diferente gere a MESMA key.
-      // (ex.: colaboradorIds=['b','a'] e ['a','b'] compartilham cache)
       const serialized = JSON.stringify([...v].map(String).sort());
       parts.push(`${k}=${serialized}`);
     } else {
-      parts.push(`${k}=${v}`);
+      parts.push(`${k}=${cacheKeyValue(k, v)}`);
     }
   }
   return parts.join(':');
@@ -373,10 +383,10 @@ async function loadEmitidosUncached({ start, end, equipe, produto, granularity, 
       LEFT JOIN core.colaboradores c ON c.colaborador_id = b.dono_id
       LEFT JOIN core.produtos pr     ON pr.produto_id    = b.produto_id
       WHERE b.data_criacao_deal IS NOT NULL
-        AND b.data_criacao_deal::date >= $1::date
-        AND b.data_criacao_deal::date <  $2::date
-        AND b.data_emissao::date      >= $1::date
-        AND b.data_emissao::date      <  $2::date${filters}
+        AND b.data_criacao_deal >= $1::date
+        AND b.data_criacao_deal <  $2::date
+        AND b.data_emissao      >= $1::date
+        AND b.data_emissao      <  $2::date${filters}
       GROUP BY colaborador, c.nome_equipe${gran ? `, ${dateExpr}` : ''}
       ORDER BY ${gran ? 'periodo, colaborador' : 'colaborador'}
     `;
@@ -398,8 +408,8 @@ async function loadEmitidosUncached({ start, end, equipe, produto, granularity, 
          COUNT(*)::int as total`;
   query += `
     FROM core.view_emitidos e
-    WHERE e.data_emissao::date >= $1::date
-      AND e.data_emissao::date <  $2::date
+    WHERE e.data_emissao >= $1::date
+      AND e.data_emissao <  $2::date
   `;
   const params = [start, end];
   let idx = 3;
@@ -427,7 +437,7 @@ export async function loadEmitidosTotal(params = {}) {
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
-// ASSINADOS
+// ASSINADOS  (corrigido: produto no SELECT e GROUP BY)
 // ═════════════════════════════════════════════════════════════════════════════
 
 export async function loadAssinados(options = {}) {
@@ -482,18 +492,19 @@ async function loadAssinadosUncached({ start, end, equipe, produto, granularity,
       )
       SELECT
         COALESCE(NULLIF(TRIM(c.nome), ''), 'Sem responsável') AS colaborador,
-        COALESCE(c.nome_equipe, '')                           AS equipe${gran ? `,
-        ${dateExpr} AS periodo` : ''},
+        COALESCE(c.nome_equipe, '')                           AS equipe,
+        COALESCE(pr.nome_produto, '(sem produto)')            AS produto,
+        ${gran ? `${dateExpr} AS periodo,` : ''}
         COUNT(DISTINCT COALESCE(b.deal_id::text, 'assinatura:' || b.assinatura_id::text))::int AS total
       FROM base b
       LEFT JOIN core.colaboradores c ON c.colaborador_id = b.dono_id
       LEFT JOIN core.produtos pr     ON pr.produto_id    = b.produto_id
       WHERE b.data_criacao_deal IS NOT NULL
-        AND b.data_criacao_deal::date >= $1::date
-        AND b.data_criacao_deal::date <  $2::date
-        AND b.data_assinatura::date   >= $1::date
-        AND b.data_assinatura::date   <  $2::date${filters}
-      GROUP BY colaborador, c.nome_equipe${gran ? `, ${dateExpr}` : ''}
+        AND b.data_criacao_deal >= $1::date
+        AND b.data_criacao_deal <  $2::date
+        AND b.data_assinatura   >= $1::date
+        AND b.data_assinatura   <  $2::date${filters}
+      GROUP BY colaborador, c.nome_equipe, pr.nome_produto${gran ? `, ${dateExpr}` : ''}
       ORDER BY ${gran ? 'periodo, colaborador' : 'colaborador'}
     `;
     const result = await analyticsQuery(query, params, priority);
@@ -506,16 +517,18 @@ async function loadAssinadosUncached({ start, end, equipe, produto, granularity,
     ? `SELECT
          COALESCE(NULLIF(TRIM(consultor_responsavel_assinatura), ''), 'Sem responsável') as colaborador,
          COALESCE(equipe_responsavel_assinatura, '') as equipe,
+         COALESCE(NULLIF(TRIM(produto), ''), '(sem produto)') as produto,
          (DATE_TRUNC('${gran}', data_assinatura))::date as periodo,
          COUNT(*)::int as total`
     : `SELECT
          COALESCE(NULLIF(TRIM(consultor_responsavel_assinatura), ''), 'Sem responsável') as colaborador,
          COALESCE(equipe_responsavel_assinatura, '') as equipe,
+         COALESCE(NULLIF(TRIM(produto), ''), '(sem produto)') as produto,
          COUNT(*)::int as total`;
   query += `
     FROM core.view_assinados
-    WHERE data_assinatura::date >= $1::date
-      AND data_assinatura::date <  $2::date
+    WHERE data_assinatura >= $1::date
+      AND data_assinatura <  $2::date
   `;
   const params = [start, end];
   let idx = 3;
@@ -527,10 +540,10 @@ async function loadAssinadosUncached({ start, end, equipe, produto, granularity,
   query += prod.clause;
   params.push(...prod.params);
   query += gran
-    ? ` GROUP BY colaborador, equipe_responsavel_assinatura,
+    ? ` GROUP BY colaborador, equipe_responsavel_assinatura, produto,
          (DATE_TRUNC('${gran}', data_assinatura))::date
          ORDER BY periodo, colaborador`
-    : ` GROUP BY colaborador, equipe_responsavel_assinatura ORDER BY colaborador`;
+    : ` GROUP BY colaborador, equipe_responsavel_assinatura, produto ORDER BY colaborador`;
   const result = await analyticsQuery(query, params, priority);
   const label = `assinados:${gran || 'agg'}:prod`;
   warnIfLarge(result.rows, label);
@@ -558,10 +571,10 @@ function buildProtocoladosSafraFilter() {
   return {
     isSafra: true,
     joinClause: `INNER JOIN core.deals d ON d.deal_id = l.deal_id`,
-    whereClause: `d.data_criacao_deal::date >= $1::date
-      AND d.data_criacao_deal::date <  $2::date
-      AND d.data_ganho::date        >= $1::date
-      AND d.data_ganho::date        <  $2::date
+    whereClause: `d.data_criacao_deal >= $1::date
+      AND d.data_criacao_deal <  $2::date
+      AND d.data_ganho        >= $1::date
+      AND d.data_ganho        <  $2::date
       AND d.is_deleted IS NOT TRUE
       AND l.etapa = 'Protocolado'
       AND d.etapa_id = '${PROTOCOLADO_ETAPA_ID}'`,
@@ -654,10 +667,10 @@ function buildGanhosSafraFilter() {
   return {
     isSafra: true,
     joinClause: `INNER JOIN core.deals d ON d.deal_id = l.deal_id`,
-    whereClause: `d.data_criacao_deal::date >= $1::date
-      AND d.data_criacao_deal::date <  $2::date
-      AND d.data_ganho::date        >= $1::date
-      AND d.data_ganho::date        <  $2::date
+    whereClause: `d.data_criacao_deal >= $1::date
+      AND d.data_criacao_deal <  $2::date
+      AND d.data_ganho        >= $1::date
+      AND d.data_ganho        <  $2::date
       AND d.etapa_id <> '${GANHO_SAFRA_ETAPA_ID_EXCLUIDA}'
       AND LOWER(TRIM(l.etapa)) <> 'venda perdida'
       AND l.responsavel_lead IS NOT NULL`,
@@ -719,11 +732,12 @@ async function loadGanhosUncached({ start, end, equipe, produto, granularity, de
   `;
 
   if (somenteDemandaAtual) {
+    // ← sargável preservando a semântica "mês corrente em UTC"
     query += ` AND EXISTS (
       SELECT 1 FROM core.assinaturas a
       WHERE a.deal_id = l.deal_id
-        AND (a.data_assinatura AT TIME ZONE 'UTC')::date >= DATE_TRUNC('month', $1::date)
-        AND (a.data_assinatura AT TIME ZONE 'UTC')::date <  DATE_TRUNC('month', $1::date) + INTERVAL '1 month'
+        AND a.data_assinatura >= ((DATE_TRUNC('month', $1::date)::timestamp) AT TIME ZONE 'UTC')
+        AND a.data_assinatura <  (((DATE_TRUNC('month', $1::date) + INTERVAL '1 month')::timestamp) AT TIME ZONE 'UTC')
     )`;
   }
 
@@ -754,7 +768,7 @@ export async function loadGanhosTotal(params = {}) {
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
-// PERDIDOS
+// PERDIDOS  (sargável preservando UTC explícito)
 // ═════════════════════════════════════════════════════════════════════════════
 
 export async function loadPerdidos(options = {}) {
@@ -782,8 +796,8 @@ async function loadPerdidosUncached({ start, end, equipe, produto, granularity, 
   query += `
     FROM core.view_app_juridico_auditoria l
     LEFT JOIN core.view_app_colaboradores c ON l.responsavel_lead = c.nome
-    WHERE (l.data_perda AT TIME ZONE 'UTC')::date >= $1
-      AND (l.data_perda AT TIME ZONE 'UTC')::date < $2
+    WHERE l.data_perda >= ($1::date::timestamp AT TIME ZONE 'UTC')
+      AND l.data_perda <  ($2::date::timestamp AT TIME ZONE 'UTC')
       AND l.etapa = 'Venda perdida'
   `;
   const params = [start, end];
@@ -832,8 +846,8 @@ async function loadDesqualificadosUncached({ start, end, equipe, produto, granul
   const isSafra = String(mode || '').toLowerCase() === 'safra';
   const safraClause = isSafra
     ? `
-      AND d.data_criacao_deal::date >= $1::date
-      AND d.data_criacao_deal::date <  $2::date`
+      AND d.data_criacao_deal >= $1::date
+      AND d.data_criacao_deal <  $2::date`
     : '';
 
   let base = `
@@ -849,8 +863,8 @@ async function loadDesqualificadosUncached({ start, end, equipe, produto, granul
     LEFT JOIN core.produtos pr ON pr.produto_id = d.produto_id
     WHERE h.etapa_nova_id = ${DESQ_ETAPA_ID}
       AND d.etapa_id = ${DESQ_ETAPA_ID}
-      AND h.data_movimentacao::date >= $1::date
-      AND h.data_movimentacao::date <  $2::date${safraClause}
+      AND h.data_movimentacao >= $1::date
+      AND h.data_movimentacao <  $2::date${safraClause}
   `;
 
   const params = [start, end];
@@ -915,8 +929,8 @@ async function loadLeadsRecebidosGranUncached({ start, end, equipe, produto, gra
     LEFT JOIN core.produtos pr
       ON pr.produto_id = d.produto_id
     WHERE d.data_distribuicao_comercial IS NOT NULL
-      AND d.data_distribuicao_comercial::date >= $1::date
-      AND d.data_distribuicao_comercial::date <  $2::date
+      AND d.data_distribuicao_comercial >= $1::date
+      AND d.data_distribuicao_comercial <  $2::date
   `;
   const params = [start, end];
   let idx = 3;
@@ -1008,8 +1022,8 @@ async function loadLeadsRecebidosAggUncached({ start, end, equipe, produto, prio
       LEFT JOIN protocolo_por_deal pp
         ON pp.deal_id = d.deal_id
       WHERE d.data_distribuicao_comercial IS NOT NULL
-        AND d.data_distribuicao_comercial::date >= $1::date
-        AND d.data_distribuicao_comercial::date <  $2::date
+        AND d.data_distribuicao_comercial >= $1::date
+        AND d.data_distribuicao_comercial <  $2::date
   `;
   const params = [start, end];
   let idx = 3;
@@ -1091,8 +1105,8 @@ async function loadLigacoesUncached({ start, end, granularity, priority = 'high'
          AVG(tma)::numeric(12, 2) AS tma_medio`;
   query += `
     FROM madm.view_base_olos_temp
-    WHERE call_date::date >= $1::date
-      AND call_date::date < $2::date
+    WHERE call_date >= $1::date
+      AND call_date <  $2::date
   `;
   const params = [
     start, end,
@@ -1143,8 +1157,8 @@ async function loadLigacoesTabulacoesUncached({ start, end, categoria, priority 
            equipe AS equipe,
            COUNT(*)::int AS total
     FROM madm.view_base_olos_temp
-    WHERE call_date::date >= $1::date
-      AND call_date::date < $2::date
+    WHERE call_date >= $1::date
+      AND call_date <  $2::date
       AND LOWER(BTRIM(qualification_name)) = ANY($3::text[])
     GROUP BY qualification_name, agent_name, equipe
     ORDER BY total DESC, tabulacao
@@ -1175,8 +1189,8 @@ async function loadLigacoesProdutivasUncached({ start, end, equipe, colaborador,
     SELECT COUNT(*)::int AS total
     FROM madm.view_base_olos_temp
     WHERE qualification_name = ANY($1::text[])
-      AND call_date::date >= $2::date
-      AND call_date::date < $3::date
+      AND call_date >= $2::date
+      AND call_date <  $3::date
   `;
   const params = [QUALIFICATIONS.productive, start, end];
   let idx = 4;
@@ -1226,8 +1240,8 @@ async function loadLeadsStagesUncached({ start, end, equipe, produto, priority =
     LEFT JOIN core.produtos pr
       ON pr.produto_id = d.produto_id
     WHERE d.data_distribuicao_comercial IS NOT NULL
-      AND d.data_distribuicao_comercial::date >= $1::date
-      AND d.data_distribuicao_comercial::date <  $2::date
+      AND d.data_distribuicao_comercial >= $1::date
+      AND d.data_distribuicao_comercial <  $2::date
   `;
   const params = [start, end];
   let idx = 3;
@@ -1278,8 +1292,8 @@ async function loadLeadsStagesCatalogUncached({ start, end, priority = 'high' })
                                 AND (p.crm IS NULL OR e.crm = p.crm)
     LEFT JOIN core.produtos    pr ON pr.produto_id = d.produto_id
     WHERE d.data_distribuicao_comercial IS NOT NULL
-      AND d.data_distribuicao_comercial::date >= $1::date
-      AND d.data_distribuicao_comercial::date <  $2::date
+      AND d.data_distribuicao_comercial >= $1::date
+      AND d.data_distribuicao_comercial <  $2::date
     ORDER BY pipeline, etapa, produto
   `;
   const result = await analyticsQuery(query, [start, end], priority);
@@ -1306,8 +1320,8 @@ async function loadWeeklyUncached({ start, end, priority = 'high' }) {
       (DATE_TRUNC('week', data_assinatura))::date as semana,
       COUNT(*)::int as vendas
     FROM core.view_assinados
-    WHERE data_assinatura::date >= $1::date
-      AND data_assinatura::date <  $2::date
+    WHERE data_assinatura >= $1::date
+      AND data_assinatura <  $2::date
       AND UPPER(TRIM(produto)) NOT IN ${EXCLUDED_PROD_PRODUCTS_SQL}
     GROUP BY (DATE_TRUNC('week', data_assinatura))::date
     ORDER BY semana
@@ -1340,8 +1354,8 @@ async function loadAssinadosDiarioPorEquipeUncached({ inicio, fim, equipe, prior
            data_assinatura::date as dia,
            COUNT(*)::int as total
     FROM core.view_assinados
-    WHERE data_assinatura::date >= $1::date
-      AND data_assinatura::date <  $2::date
+    WHERE data_assinatura >= $1::date
+      AND data_assinatura <  $2::date
       AND UPPER(TRIM(produto)) NOT IN ${EXCLUDED_PROD_PRODUCTS_SQL}
   `;
   const params = [inicio, fim];
@@ -1382,8 +1396,8 @@ async function loadAssinadosDiarioColaboradorUncached({ inicio, fim, priority = 
            consultor_responsavel_assinatura as colaborador,
            COUNT(*)::int as total
     FROM core.view_assinados
-    WHERE data_assinatura::date >= $1::date
-      AND data_assinatura::date <  $2::date
+    WHERE data_assinatura >= $1::date
+      AND data_assinatura <  $2::date
     GROUP BY dia, consultor_responsavel_assinatura
     ORDER BY dia, consultor_responsavel_assinatura
   `;
@@ -1454,7 +1468,6 @@ async function loadDemandaUncached({ tipo, equipe, produto, priority = 'high' })
   query += prod.clause;
   params.push(...prod.params);
   query += ` ORDER BY a.data_assinatura DESC`;
-  // Em telas ativas usa a prioridade da requisição; em refresh usa prioridade baixa.
   const result = await analyticsQuery(query, params, priority);
   const label = `demanda:${tipo}`;
   warnIfLarge(result.rows, label);
@@ -1507,8 +1520,8 @@ async function loadStageCountsUncached({
   if (isSafra) {
     filters += `
       AND d.data_criacao_deal IS NOT NULL
-      AND d.data_criacao_deal::date >= $1::date
-      AND d.data_criacao_deal::date <  $2::date`;
+      AND d.data_criacao_deal >= $1::date
+      AND d.data_criacao_deal <  $2::date`;
   }
   if (equipe && equipe !== 'todas') {
     filters += ` AND LOWER(TRIM(c.nome_equipe)) = LOWER(TRIM($${idx}))`;
@@ -1537,16 +1550,16 @@ async function loadStageCountsUncached({
       FROM core.historico_movimentacoes h
       INNER JOIN core.deals d ON d.deal_id = h.deal_id${joins}
       WHERE h.etapa_nova_id IN (${etapaList(ids)})
-        AND h.data_movimentacao::date >= $1::date
-        AND h.data_movimentacao::date <  $2::date${filters}`;
+        AND h.data_movimentacao >= $1::date
+        AND h.data_movimentacao <  $2::date${filters}`;
 
    const query = `
     WITH movimentos AS (
       SELECT ${cols}, 'recebidos' AS etapa
       FROM core.deals d${joins}
       WHERE d.data_distribuicao_comercial IS NOT NULL
-        AND d.data_distribuicao_comercial::date >= $1::date
-        AND d.data_distribuicao_comercial::date <  $2::date${filters}
+        AND d.data_distribuicao_comercial >= $1::date
+        AND d.data_distribuicao_comercial <  $2::date${filters}
       UNION ALL${stageCte('em_contato', STAGE_COUNT_ETAPAS.em_contato)}
       UNION ALL${stageCte('coleta', STAGE_COUNT_ETAPAS.coleta)}
     )
@@ -1635,8 +1648,8 @@ async function loadAssinaturasFunilUncached({
         FROM core.view_emitidos e
         LEFT JOIN colaboradores_unicos c
           ON LOWER(TRIM(c.nome)) = LOWER(TRIM(e.consultor_responsavel_emissao))
-        WHERE e.data_emissao::date >= $1::date
-          AND e.data_emissao::date <  $2::date${emitidosFilters}
+        WHERE e.data_emissao >= $1::date
+          AND e.data_emissao <  $2::date${emitidosFilters}
         GROUP BY c.colaborador_id,
                  COALESCE(NULLIF(TRIM(e.consultor_responsavel_emissao), ''), 'Sem responsável'),
                  COALESCE(NULLIF(TRIM(e.equipe_responsavel_emissao), ''), c.nome_equipe, '')
@@ -1651,8 +1664,8 @@ async function loadAssinaturasFunilUncached({
         FROM core.view_assinados a
         LEFT JOIN colaboradores_unicos c
           ON LOWER(TRIM(c.nome)) = LOWER(TRIM(a.consultor_responsavel_assinatura))
-        WHERE a.data_assinatura::date >= $1::date
-          AND a.data_assinatura::date <  $2::date${assinadosFilters}
+        WHERE a.data_assinatura >= $1::date
+          AND a.data_assinatura <  $2::date${assinadosFilters}
         GROUP BY c.colaborador_id,
                  COALESCE(NULLIF(TRIM(a.consultor_responsavel_assinatura), ''), 'Sem responsável'),
                  COALESCE(NULLIF(TRIM(a.equipe_responsavel_assinatura), ''), c.nome_equipe, '')
@@ -1682,8 +1695,8 @@ async function loadAssinaturasFunilUncached({
   let idx = 3;
   let filters = `
       AND b.data_criacao_deal IS NOT NULL
-      AND b.data_criacao_deal::date >= $1::date
-      AND b.data_criacao_deal::date <  $2::date`;
+      AND b.data_criacao_deal >= $1::date
+      AND b.data_criacao_deal <  $2::date`;
   if (equipe && equipe !== 'todas') {
     filters += ` AND LOWER(TRIM(c.nome_equipe)) = LOWER(TRIM($${idx}))`;
     params.push(equipe); idx++;
@@ -1728,8 +1741,8 @@ async function loadAssinaturasFunilUncached({
                       b.dono_deal_id) AS dono_id
       FROM base b
       WHERE b.data_emissao IS NOT NULL
-        AND b.data_emissao::date >= $1::date
-        AND b.data_emissao::date <  $2::date
+        AND b.data_emissao >= $1::date
+        AND b.data_emissao <  $2::date
       UNION ALL
       SELECT b.*, 'assinados' AS tipo,
              COALESCE(b.consultor_responsavel_assinatura_id,
@@ -1737,8 +1750,8 @@ async function loadAssinaturasFunilUncached({
       FROM base b
       WHERE b.data_assinatura IS NOT NULL
         AND UPPER(TRIM(COALESCE(b.status_assinatura, ''))) = 'ASSINADO'
-        AND b.data_assinatura::date >= $1::date
-        AND b.data_assinatura::date <  $2::date
+        AND b.data_assinatura >= $1::date
+        AND b.data_assinatura <  $2::date
     )
     SELECT
       c.colaborador_id::text                                AS colaborador_id,
@@ -1763,7 +1776,7 @@ async function loadAssinaturasFunilUncached({
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
-// DISCADOR × ASSINATURAS
+// DISCADOR × ASSINATURAS  (já sargável no original — sem mudanças)
 // ═════════════════════════════════════════════════════════════════════════════
 
 const SQL_ACENTOS = 'ÁÀÂÃÄáàâãäÉÈÊËéèêëÍÌÎÏíìîïÓÒÔÕÖóòôõöÚÙÛÜúùûüÇçÑñ';

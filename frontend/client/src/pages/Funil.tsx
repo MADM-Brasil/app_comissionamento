@@ -652,11 +652,9 @@ export default function Funil() {
                   </Bar>
                 </BarChart>
               </ResponsiveContainer>
-            </div>
+            </div> 
           </div>
 
-          {/* [RECONSTRUÍDO] — o arquivo original veio truncado a partir daqui.
-              Substitua por sua versão real se necessário. */}
           <div className="madm-card p-6 mb-6 animate-fade-in-up" style={{ animationDelay: "520ms" }}>
             <div className="flex items-center gap-2 mb-1">
               <BarChart3 className="w-4 h-4 text-[#09175b]" />

@@ -96,20 +96,8 @@ const UNIDADES_MAP = Object.freeze({
 });
 const HO_UNIDADE_ID = 4;
 
-// Unidades em que o supervisor fica travado à própria equipe também no
-// fluxo CRM (aba "Movimentar", modo individual). Coordenador/Admin seguem
-// sem restrição. Link Hub (Alterar Responsável) segue a mesma regra.
 const UNIDADES_TRAVADAS_EQUIPE = new Set([2, 3, 4, 5]);
 
-// Equipes que impõem trava de destino para supervisores que PERTENCEM a elas
-// (mesmo fora das unidades 2–5). Hoje: Equipe Tatiane (unidade 1).
-//
-// Regra adicional: supervisores de unidade 1 que NÃO pertencem a uma equipe
-// reservada não veem a equipe reservada na seleção de destino e não
-// conseguem direcionar movimentações para ela (a validação final fica em
-// access-control.js, via RESERVED_DESTINATION_TEAMS).
-//
-// Chaves normalizadas (lowercase, sem acento).
 const EQUIPES_TRAVADAS_DESTINO = new Set([
   normalizeAccessValue('Equipe Tatiane'),
   normalizeAccessValue('Equipe Leticia Mathias')
@@ -230,11 +218,8 @@ const asyncRoute = handler => (req, res, next) => Promise.resolve(handler(req, r
 
 // ============================================================
 // Middleware principal de autenticação.
-//
-// Aceita JURIDICO, ASSESSOR_PLUS e SUPERVISAO+.
-// Utiliza getEffectiveAccessLevel para reconhecer corretamente
-// promoções por e-mail (ex.: ASSESSOR_PLUS).
 // ============================================================
+
 router.use(asyncRoute(async (req, res, next) => {
   const requesterEmail = email(req.session?.userId, 'Identidade da sessão');
   if (!requesterEmail) throw fail(401, 'Autenticação necessária.');
@@ -322,14 +307,6 @@ function deveOcultarEquipesReservadas(actor) {
 
 // ────────────────────────────────────────────────────────────────
 // Escopo de histórico.
-//
-// Regras:
-//   1) `todos=1` exige ADMIN.
-//   2) Admin OU Coordenador+ (incluindo ASSESSOR_PLUS) consultando
-//      status administrativos (`coordenador` / `bloqueado`) → vê TODOS
-//      os casos, sem filtro por e-mail, para que a "Visão Coordenador"
-//      funcione corretamente.
-//   3) Demais casos: escopo restrito ao próprio solicitante.
 // ────────────────────────────────────────────────────────────────
 function historyScope(req) {
   const all = req.query.todos === '1';

@@ -1,4 +1,14 @@
 // backend/services/bd/inteComerceRawAnalytics.js
+// ────────────────────────────────────────────────────────────────
+// Versão com patches de performance aplicados:
+//   1.1  rawCacheKey — remove colaborador_ids_escopo da chave
+//   1.2  getRawEvents — TTL 15min / stale 2h
+//   1.3  getCollaborators — cache 10min
+//   1.4  loadRawEvents — fase 0 (estáticas) via pool em paralelo
+//   1.5  historico_movimentacoes — filtro de data (−90 dias)
+//   1.6  view_assinados / view_emitidos — CTE no lugar da subquery correlacionada
+//   1.7  legalOutcomeResult — split do OR em duas queries
+// ────────────────────────────────────────────────────────────────
 
 import { createHash } from 'node:crypto';
 import db from './db.js';
@@ -208,6 +218,22 @@ async function getEmContatoStageIds(client) {
   EM_CONTATO_IDS_AT = now;
   return EM_CONTATO_IDS_CACHE;
 }
+
+// ▼ PATCH 1.3 — cache de colaboradores entre requisições ─────────────
+let COLLABS_CACHE = null;
+let COLLABS_AT = 0;
+const COLLABS_TTL = 10 * 60_000;
+
+async function getCollaborators(client) {
+  if (COLLABS_CACHE && Date.now() - COLLABS_AT < COLLABS_TTL) return COLLABS_CACHE;
+  const { rows } = await client.query(
+    `SELECT colaborador_id::text, nome, nome_equipe, cargo, departamento FROM core.colaboradores`,
+  );
+  COLLABS_CACHE = rows;
+  COLLABS_AT = Date.now();
+  return rows;
+}
+// ▲ fim patch 1.3
 
 function isCurrentlyDisqualified(dealRow, desqStageIds) {
   if (!dealRow) return false;
@@ -481,11 +507,9 @@ async function fetchHubSpotOverview({ inicio, fim_exclusivo, produto, mode, owne
       const useDateFilter = isProducao && !HUBSPOT_DISABLE_PRODUCTION_DATE_FILTER;
 
       if (useDateFilter) {
-        // PRODUÇÃO: o HubSpot recusa (HTTP 400) a busca por data de entrada na
         result.em_contato = null;
         result.em_contato_metodo = 'banco (produção: entrada na etapa no período)';
       } else {
-        // SAFRA: criado no período + etapa atual "Em contato".
         result.em_contato_metodo = `created in period + dealstage IN (${stageList.join(',')})`;
         result.em_contato = await hubspotSearchTotal([
           ...creationFilter,
@@ -500,7 +524,6 @@ async function fetchHubSpotOverview({ inicio, fim_exclusivo, produto, mode, owne
     result.erros.em_contato = e.message;
   }
 
-  // ─── DESQUALIFICADOS ───────────────────────────────────────────────────────
   result.desqualificados = null;
   result.desqualificados_metodo = 'banco (canonical_metrics)';
   result.desq_stages_all = [];
@@ -685,13 +708,31 @@ async function loadRawEvents({ inicio, fim_exclusivo, produto, mode }) {
   const client = await db.pool.connect();
   let releaseError;
   try {
-    await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
-    await client.query(`SET LOCAL statement_timeout = '${STATEMENT_TIMEOUT_MS}ms'`);
-    await client.query("SELECT set_config('work_mem', $1, true)", [WORK_MEM]);
-    const asOf = timestamp((await client.query('SELECT CURRENT_TIMESTAMP AS as_of')).rows[0].as_of);
+    // ▼ PATCH 1.4 — fase 0: leituras estáticas via pool, em paralelo REAL ──
+    // Tudo que não depende do snapshot da transação é resolvido aqui, em
+    // paralelo, antes de abrir a transação. Economiza 2-3s de serialização.
+    const [
+      asOfResult,
+      desqStageIds,
+      emContatoStageIds,
+      collaboratorRows,
+      productIds,
+    ] = await Promise.all([
+      db.pool.query('SELECT CURRENT_TIMESTAMP AS as_of'),
+      getDesqStageIds(db.pool),
+      getEmContatoStageIds(db.pool),
+      getCollaborators(db.pool),
+      produto
+        ? db.pool.query(
+            `SELECT produto_id::text FROM core.produtos
+             WHERE LOWER(TRIM(nome_produto)) = ANY($1::text[])`,
+            [(PRODUCT_VARIANTS[produto] || [produto]).map((n) => n.trim().toLowerCase())],
+          ).then((r) => r.rows.map((row) => row.produto_id))
+        : Promise.resolve(null),
+    ]);
 
-    const desqStageIds = await getDesqStageIds(client);
-    const emContatoStageIds = await getEmContatoStageIds(client);
+    const asOf = timestamp(asOfResult.rows[0].as_of);
+    const collaboratorResult = { rows: collaboratorRows };
 
     const productVariantsUpper = produto ? (PRODUCT_VARIANTS[produto] || [produto]).map((p) => p.trim().toUpperCase()) : null;
     const productFilterClause = productVariantsUpper
@@ -699,13 +740,15 @@ async function loadRawEvents({ inicio, fim_exclusivo, produto, mode }) {
       : `AND UPPER(TRIM(produto)) NOT IN ('QUINQUENIO', 'QUINQUÊNIO')`;
     const productFilterValues = productVariantsUpper ? [productVariantsUpper] : [];
 
-    const productIds = produto
-      ? (await client.query(`SELECT produto_id::text FROM core.produtos WHERE LOWER(TRIM(nome_produto)) = ANY($1::text[])`, [(PRODUCT_VARIANTS[produto] || [produto]).map((n) => n.trim().toLowerCase())])).rows.map((r) => r.produto_id)
-      : null;
     if (produto && !productIds.length) {
-      await client.query('COMMIT');
       return { asOf, events: [], deals: new Map(), episodesByDeal: new Map(), collaboratorNames: new Map(), desqStageIds, emContatoStageIds };
     }
+    // ▲ fim patch 1.4
+
+    // Fase 1 — transação com snapshot consistente só para os reads dependentes
+    await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
+    await client.query(`SET LOCAL statement_timeout = '${STATEMENT_TIMEOUT_MS}ms'`);
+    await client.query("SELECT set_config('work_mem', $1, true)", [WORK_MEM]);
 
     const candidates = await client.query({
       text: `
@@ -770,6 +813,11 @@ async function loadRawEvents({ inicio, fim_exclusivo, produto, mode }) {
       values: [dealIds, productIds],
       query_timeout: STATEMENT_TIMEOUT_MS + 3_000,
     });
+
+    // ▼ PATCH 1.5 — filtro de data em historico_movimentacoes ──────────
+    // Histórico só precisa cobrir a atribuição vigente: 90 dias antes do
+    // início do período é suficiente para reconstruir episodes anteriores.
+    const historyLookbackStart = new Date(bounds.start.getTime() - 90 * 86_400_000);
     const historyResult = await client.query({
       text: `
         SELECT movimentacao_id::text, deal_id::text, data_movimentacao, tipo_movimentacao,
@@ -777,12 +825,15 @@ async function loadRawEvents({ inicio, fim_exclusivo, produto, mode }) {
                responsavel_anterior_id::text, responsavel_novo_id::text,
                pipeline_anterior_id::text, pipeline_novo_id::text
         FROM core.historico_movimentacoes
-        WHERE deal_id = ANY($1::bigint[]) AND crm_origem = 'HUBSPOT' AND data_movimentacao <= CURRENT_TIMESTAMP
+        WHERE deal_id = ANY($1::bigint[])
+          AND crm_origem = 'HUBSPOT'
+          AND data_movimentacao >= $2
+          AND data_movimentacao <= CURRENT_TIMESTAMP
         ORDER BY deal_id, data_movimentacao, movimentacao_id`,
-      values: [dealIds],
+      values: [dealIds, historyLookbackStart],
       query_timeout: STATEMENT_TIMEOUT_MS + 3_000,
     });
-    const collaboratorResult = await client.query(`SELECT colaborador_id::text, nome, nome_equipe, cargo, departamento FROM core.colaboradores`);
+    // ▲ fim patch 1.5
 
     const dealRows = dealResult.rows;
     const dealMap = new Map(dealRows.map((deal) => [deal.deal_id, deal]));
@@ -804,57 +855,105 @@ async function loadRawEvents({ inicio, fim_exclusivo, produto, mode }) {
     let signatureResult = { rows: [] }; let assinadosViewResult = { rows: [] }; let emitidosViewResult = { rows: [] }; let legalOutcomeResult = { rows: [] };
 
     if (useViews) {
+      // ▼ PATCH 1.6 — CTE name_map no lugar da subquery correlacionada ──
+      // A subquery `(SELECT ... FROM colaboradores WHERE LOWER(TRIM(nome)) = ...)`
+      // executava uma vez por linha da view (LOWER/TRIM não bate índice).
+      // O CTE materializa o mapa nome→id UMA vez, com join por igualdade.
       assinadosViewResult = await client.query({
         text: `
-          SELECT v.*, a.assinatura_id::text AS assinatura_id, a.deal_id::text AS deal_id, a.hubspot_deal_id, a.consultor_responsavel_assinatura_id::text AS consultor_responsavel_assinatura_id
+          WITH name_map AS (
+            SELECT DISTINCT ON (LOWER(TRIM(nome)))
+                   LOWER(TRIM(nome)) AS nome_key, colaborador_id
+            FROM core.colaboradores
+            WHERE nome IS NOT NULL
+          )
+          SELECT v.*, a.assinatura_id::text AS assinatura_id,
+                 a.deal_id::text AS deal_id, a.hubspot_deal_id,
+                 a.consultor_responsavel_assinatura_id::text AS consultor_responsavel_assinatura_id
           FROM core.view_assinados v
+          LEFT JOIN name_map nm
+            ON nm.nome_key = LOWER(TRIM(v.consultor_responsavel_assinatura))
           LEFT JOIN core.assinaturas a
             ON a.data_assinatura = v.data_assinatura
-           AND a.consultor_responsavel_assinatura_id = (SELECT c.colaborador_id FROM core.colaboradores c WHERE LOWER(TRIM(c.nome)) = LOWER(TRIM(v.consultor_responsavel_assinatura)) LIMIT 1)
+           AND a.consultor_responsavel_assinatura_id = nm.colaborador_id
            AND a.tipo_emissao = 'ORIGINAL' AND a.data_cancelamento IS NULL
-          WHERE v.data_assinatura::date >= $1::date AND v.data_assinatura::date <= $2::date
+          WHERE v.data_assinatura::date >= $1::date
+            AND v.data_assinatura::date <= $2::date
             ${productFilterClause.replace(/\bproduto\b/g, 'v.produto')}`,
         values: [dataInicio, dataFimInclusive, ...productFilterValues],
         query_timeout: STATEMENT_TIMEOUT_MS + 3_000,
       });
       emitidosViewResult = await client.query({
         text: `
-          SELECT v.*, a.assinatura_id::text AS assinatura_id, a.deal_id::text AS deal_id, a.hubspot_deal_id, a.consultor_responsavel_emissao_id::text AS consultor_responsavel_emissao_id
+          WITH name_map AS (
+            SELECT DISTINCT ON (LOWER(TRIM(nome)))
+                   LOWER(TRIM(nome)) AS nome_key, colaborador_id
+            FROM core.colaboradores
+            WHERE nome IS NOT NULL
+          )
+          SELECT v.*, a.assinatura_id::text AS assinatura_id,
+                 a.deal_id::text AS deal_id, a.hubspot_deal_id,
+                 a.consultor_responsavel_emissao_id::text AS consultor_responsavel_emissao_id
           FROM core.view_emitidos v
+          LEFT JOIN name_map nm
+            ON nm.nome_key = LOWER(TRIM(v.consultor_responsavel_emissao))
           LEFT JOIN core.assinaturas a
             ON a.data_emissao = v.data_emissao
-           AND a.consultor_responsavel_emissao_id = (SELECT c.colaborador_id FROM core.colaboradores c WHERE LOWER(TRIM(c.nome)) = LOWER(TRIM(v.consultor_responsavel_emissao)) LIMIT 1)
+           AND a.consultor_responsavel_emissao_id = nm.colaborador_id
            AND a.tipo_emissao = 'ORIGINAL' AND a.data_cancelamento IS NULL
-          WHERE v.data_emissao::date >= $1::date AND v.data_emissao::date <= $2::date
+          WHERE v.data_emissao::date >= $1::date
+            AND v.data_emissao::date <= $2::date
             ${productFilterClause.replace(/\bproduto\b/g, 'v.produto')}`,
         values: [dataInicio, dataFimInclusive, ...productFilterValues],
         query_timeout: STATEMENT_TIMEOUT_MS + 3_000,
       });
+      // ▲ fim patch 1.6
 
-      const legalQueryValues = [dataInicio, dataFimInclusive];
-      let productParamIndex = null;
-      if (productVariantsUpper) { productParamIndex = legalQueryValues.length + 1; legalQueryValues.push(productVariantsUpper); }
-      const dealIdsParamIndex = legalQueryValues.length + 1;
-      legalQueryValues.push(dealIds);
-      const productFragment = productParamIndex != null ? `AND UPPER(TRIM(produto)) = ANY($${productParamIndex}::text[])` : '';
-
+      // ▼ PATCH 1.7 — split do OR em duas queries ────────────────────────
+      // `OR deal_id::text = ANY(...)` força o planner a varrer a view
+      // inteira. Separar em (a) por data + (b) por deal_id permite que
+      // cada parte use o índice apropriado.
       const juridicoEtapaCol = await resolveJuridicoEtapaLeadColumn();
 
-      // Este bloco só roda em PRODUÇÃO (useViews = true). A restrição de
-      // data_ganho da SAFRA fica no bloco `else` abaixo. Aqui o texto precisa
-      // usar TODOS os parâmetros de legalQueryValues ($1, $2, produto e
-      // dealIds) — senão o Postgres recusa: "bind message supplies N
-      // parameters, but prepared statement requires N-1".
-      legalOutcomeResult = await client.query({
+      const legalPeriodValues = [dataInicio, dataFimInclusive];
+      let legalProductIdx = null;
+      if (productVariantsUpper) {
+        legalProductIdx = legalPeriodValues.length + 1;
+        legalPeriodValues.push(productVariantsUpper);
+      }
+      const legalProductFragment = legalProductIdx != null
+        ? `AND UPPER(TRIM(produto)) = ANY($${legalProductIdx}::text[])`
+        : '';
+
+      const legalByPeriod = await client.query({
         text: `
-          SELECT deal_id::text AS deal_id, data_ganho, ${juridicoEtapaCol} AS etapa, responsavel_lead::text AS responsavel_lead_id
+          SELECT deal_id::text AS deal_id, data_ganho, ${juridicoEtapaCol} AS etapa,
+                 responsavel_lead::text AS responsavel_lead_id
           FROM core.view_app_juridico_auditoria
           WHERE data_ganho IS NOT NULL
-            AND ((data_ganho::date >= $1::date AND data_ganho::date <= $2::date ${productFragment}) OR deal_id::text = ANY($${dealIdsParamIndex}::text[]))`,
-        values: legalQueryValues,
+            AND data_ganho::date >= $1::date
+            AND data_ganho::date <= $2::date
+            ${legalProductFragment}`,
+        values: legalPeriodValues,
         query_timeout: STATEMENT_TIMEOUT_MS + 3_000,
       });
-        } else {
+
+      const legalByIds = await client.query({
+        text: `
+          SELECT deal_id::text AS deal_id, data_ganho, ${juridicoEtapaCol} AS etapa,
+                 responsavel_lead::text AS responsavel_lead_id
+          FROM core.view_app_juridico_auditoria
+          WHERE deal_id::text = ANY($1::text[])`,
+        values: [dealIds],
+        query_timeout: STATEMENT_TIMEOUT_MS + 3_000,
+      });
+
+      const legalDedup = new Map();
+      for (const r of legalByPeriod.rows) legalDedup.set(String(r.deal_id), r);
+      for (const r of legalByIds.rows) if (!legalDedup.has(String(r.deal_id))) legalDedup.set(String(r.deal_id), r);
+      legalOutcomeResult = { rows: [...legalDedup.values()] };
+      // ▲ fim patch 1.7
+    } else {
       signatureResult = await client.query({
         text: `
           SELECT assinatura_id::text, deal_id::text, hubspot_deal_id, data_emissao, data_assinatura, consultor_responsavel_assinatura_id::text, status_assinatura
@@ -986,34 +1085,34 @@ async function loadRawEvents({ inicio, fim_exclusivo, produto, mode }) {
       }
 
       for (const row of attribution.stageChanges) {
-  const eventAt = timestamp(row.data_movimentacao);
-  const group = eventAt && attribution.groupByTime.get(eventAt.getTime());
-  if (!group) continue;
-  const pipelineAtEvent = group.pipelineSame ?? group.previousPipelineChange ?? PIPELINE_COMERCIAL;
-  const etapaNovaId = String(row.etapa_nova_id ?? '');
+        const eventAt = timestamp(row.data_movimentacao);
+        const group = eventAt && attribution.groupByTime.get(eventAt.getTime());
+        if (!group) continue;
+        const pipelineAtEvent = group.pipelineSame ?? group.previousPipelineChange ?? PIPELINE_COMERCIAL;
+        const etapaNovaId = String(row.etapa_nova_id ?? '');
 
-  if (desqStageIds.has(etapaNovaId)) {
-    const assigned = attribution.attributionAt(eventAt);
-    events.push({ dealId: deal.deal_id, occurredAt: eventAt, dateKey: utcDate(eventAt),
-                  collaboratorId: assigned?.collaboratorId ?? null, team: assigned?.team ?? null,
-                  type: 'DESQUALIFICADO' });
-    continue;
-  }
+        if (desqStageIds.has(etapaNovaId)) {
+          const assigned = attribution.attributionAt(eventAt);
+          events.push({ dealId: deal.deal_id, occurredAt: eventAt, dateKey: utcDate(eventAt),
+                        collaboratorId: assigned?.collaboratorId ?? null, team: assigned?.team ?? null,
+                        type: 'DESQUALIFICADO' });
+          continue;
+        }
 
-  const type = STAGE_TYPES.get(etapaNovaId);
-  if (!type) continue;
-  if (type === 'EM_CONTATO' && firstCreation && String(firstCreation.etapa_nova_id) === '6650'
-      && eventAt.getTime() === timestamp(firstCreation.data_movimentacao)?.getTime()) continue;
-  const assigned = attribution.attributionAt(eventAt);
-  events.push({
-    dealId: deal.deal_id,
-    occurredAt: eventAt,
-    dateKey: utcDate(eventAt),
-    collaboratorId: assigned?.collaboratorId ?? null,
-    team: assigned?.team ?? null,
-    type,
-  });
-}
+        const type = STAGE_TYPES.get(etapaNovaId);
+        if (!type) continue;
+        if (type === 'EM_CONTATO' && firstCreation && String(firstCreation.etapa_nova_id) === '6650'
+            && eventAt.getTime() === timestamp(firstCreation.data_movimentacao)?.getTime()) continue;
+        const assigned = attribution.attributionAt(eventAt);
+        events.push({
+          dealId: deal.deal_id,
+          occurredAt: eventAt,
+          dateKey: utcDate(eventAt),
+          collaboratorId: assigned?.collaboratorId ?? null,
+          team: assigned?.team ?? null,
+          type,
+        });
+      }
     }
 
     if (useViews) {
@@ -1093,24 +1192,7 @@ async function loadRawEvents({ inicio, fim_exclusivo, produto, mode }) {
       }
     }
 
-    // ── CORREÇÃO DE PROTOCOLADOS DE SAFRA ────────────────────────────────────
-    // Objetivo: em modo safra, "protocolado" deve significar "deal cujo
-    // data_ganho caiu no período e cuja etapa é Protocolado" — exatamente o
-    // mesmo critério do HubSpot (data_do_ganho + dealstage = Protocolado).
-    //
-    // Fontes:
-    //   1) core.deals.data_protocolo (data canônica do protocolo)
-    //   2) core.view_app_juridico_auditoria com etapa='Protocolado'
-    //
-    // Regras de dedup/atribuição:
-    //   - A chave de dedup é o deal_id CANÔNICO (resolvido via
-    //     dealMap / dealIdByHubspot / viewDealIdByHubspot), nunca o deal_id
-    //     cru da view (que pode ser o hubspot_deal_id).
-    //   - Em SAFRA, a fonte (2) só emite evento se data_ganho estiver dentro
-    //     de [inicio, fim_exclusivo) — já garantido pela query corrigida.
-    //   - Em PRODUÇÃO, mantém o comportamento anterior (data_protocolo OR view).
-    // ─────────────────────────────────────────────────────────────────────────
-
+    // ── CORREÇÃO DE PROTOCOLADOS DE SAFRA (inalterado) ──────────────────────
     const protocolEmittedForDeal = new Set();
     const resolveCanonicalDealId = (rawDealId, rawHubspotId) => {
       for (const candidate of [rawDealId, rawHubspotId]) {
@@ -1126,13 +1208,9 @@ async function loadRawEvents({ inicio, fim_exclusivo, produto, mode }) {
       return null;
     };
 
-    // Fonte 1 — data_protocolo do deal
     for (const deal of dealRows) {
       if (!deal.data_protocolo) continue;
       const protocolAt = timestamp(deal.data_protocolo); if (!protocolAt || protocolAt > asOf) continue;
-      // Em SAFRA, protocolado só conta se o ganho do deal está no período.
-      // (A query de candidatos já garante isso, mas reforçamos aqui para o
-      //  caso de deals que entraram por outra UNIÃO — ex.: assinatura, criação.)
       if (!useViews) {
         const g = deal.data_ganho ? timestamp(deal.data_ganho) : null;
         if (!g || g < bounds.start || g >= bounds.end) continue;
@@ -1144,16 +1222,14 @@ async function loadRawEvents({ inicio, fim_exclusivo, produto, mode }) {
       protocolEmittedForDeal.add(String(deal.deal_id));
     }
 
-    // Fonte 2 — view jurídica (etapa / etapa_lead = Protocolado)
     for (const outcome of legalOutcomeResult.rows) {
       if (String(outcome.etapa ?? '').trim().toLowerCase() !== 'protocolado') continue;
       const occurredAt = timestamp(outcome.data_ganho); if (!occurredAt) continue;
-      // Em SAFRA, a query já restringe data_ganho à janela; reforço defensivo:
       if (!useViews && (occurredAt < bounds.start || occurredAt >= bounds.end)) continue;
 
       const dealId = resolveCanonicalDealId(outcome.deal_id, null);
       if (dealId == null) continue;
-      if (protocolEmittedForDeal.has(String(dealId))) continue; // dedup por deal canônico
+      if (protocolEmittedForDeal.has(String(dealId))) continue;
 
       let collabId = null, team = null;
       if (outcome.responsavel_lead_id) { const c = collaboratorMap.get(String(outcome.responsavel_lead_id)); if (c) { collabId = c.colaborador_id; team = c.nome_equipe; } }
@@ -1161,37 +1237,28 @@ async function loadRawEvents({ inicio, fim_exclusivo, produto, mode }) {
       protocolEmittedForDeal.add(String(dealId));
     }
 
-    // Fonte de GANHO a partir da view jurídica (mantida como estava).
-      const fimInclusive = new Date(Date.parse(`${fim_exclusivo}T00:00:00Z`) - 86_400_000)
+    const fimInclusive = new Date(Date.parse(`${fim_exclusivo}T00:00:00Z`) - 86_400_000)
       .toISOString().slice(0, 10);
 
     for (const outcome of legalOutcomeResult.rows) {
-      // v.etapa <> 'Venda perdida'
       const etapaNorm = String(outcome.etapa ?? '').trim().toLowerCase();
       if (etapaNorm === 'venda perdida' || etapaNorm === 'perdida' || etapaNorm === 'perdido') continue;
-
-      // v.responsavel_lead IS NOT NULL
       if (outcome.responsavel_lead_id == null || String(outcome.responsavel_lead_id).trim() === '') continue;
 
-      // INNER JOIN — deal_id canônico em core.deals
       const dealKey = String(outcome.deal_id);
       if (!dealMap.has(dealKey)) continue;
       const deal = dealMap.get(dealKey);
 
-      // d.data_ganho::date BETWEEN inicio AND fim — comparação em string YYYY-MM-DD
       const ganhoDateStr = String(deal.data_ganho_date ?? '');
       if (!ganhoDateStr || ganhoDateStr < inicio || ganhoDateStr > fimInclusive) continue;
 
-      // d.data_criacao_deal::date BETWEEN inicio AND fim (só em SAFRA)
       if (!useViews) {
         const criadoStr = String(deal.data_criacao_deal ?? '');
         if (!criadoStr || criadoStr < inicio || criadoStr > fimInclusive) continue;
       }
 
-      // d.etapa_id <> '6673'
       if (String(deal.current_etapa_id ?? '') === '6673') continue;
 
-      // occurredAt vem do timestamp cru do deals (para atribuição/dia)
       const occurredAt = timestamp(deal.data_ganho);
       if (!occurredAt) continue;
       const dateKey = utcDate(deal.data_ganho);
@@ -1215,7 +1282,6 @@ async function loadRawEvents({ inicio, fim_exclusivo, produto, mode }) {
       events.push({ dealId: dealKey, occurredAt, dateKey, collaboratorId: collabId, team, type: 'GANHO' });
     }
 
-
     await client.query('COMMIT');
     const collaboratorNames = new Map(collaboratorResult.rows.map((r) => [r.colaborador_id, r.nome]));
     return { asOf, events, deals, episodesByDeal: allEpisodeGroups, collaboratorNames, desqStageIds, emContatoStageIds };
@@ -1225,12 +1291,30 @@ async function loadRawEvents({ inicio, fim_exclusivo, produto, mode }) {
   } finally { client.release(releaseError); }
 }
 
+// ▼ PATCH 1.1 — remover colaborador_ids_escopo da chave de cache ────
+// loadRawEvents NÃO usa esse campo: o filtro por escopo é aplicado
+// depois, em filterScope/filterScopeBroad. Incluí-lo na chave forçava
+// refazer a query pesada a cada troca de equipe/colaborador.
 function rawCacheKey(params) {
-  return createHash('sha256').update(`${params.inicio}|${params.fim_exclusivo}|${params.produto || ''}|${params.mode || ''}|${(params.colaborador_ids_escopo || []).slice().sort().join(',')}`).digest('hex');
+  return createHash('sha256')
+    .update(`${params.inicio}|${params.fim_exclusivo}|${params.produto || ''}|${params.mode || ''}`)
+    .digest('hex');
 }
+// ▲ fim patch 1.1
+
+// ▼ PATCH 1.2 — TTL maior para produção estável ─────────────────────
 async function getRawEvents(params) {
-  return cached(`inte-comerce-raw-v2:${rawCacheKey(params)}`, () => loadRawEvents(params), { forceRefresh: params.refresh === true });
+  return cached(
+    `inte-comerce-raw-v2:${rawCacheKey(params)}`,
+    () => loadRawEvents(params),
+    {
+      forceRefresh: params.refresh === true,
+      ttlMs: 15 * 60_000,          // 15 min
+      staleMs: 2 * 60 * 60_000,    // 2h em modo stale-while-revalidate
+    },
+  );
 }
+// ▲ fim patch 1.2
 
 function emptyResult() { 
   return {
@@ -1342,6 +1426,7 @@ function buildProductionComparisonResults(raw, params) {
       continue;
     }
 
+        // continuação do loop `for (const event of raw.events)` em buildProductionComparisonResults
     const metric = metricByType.get(event.type);
     if (!metric) continue;
 

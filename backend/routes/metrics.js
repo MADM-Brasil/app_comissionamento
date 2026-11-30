@@ -1,5 +1,5 @@
-
 import express from 'express';
+import { createHash } from 'node:crypto';
 import db from '../services/bd/db.js';
 import {
   resolveNomesPorEquipe,
@@ -38,11 +38,13 @@ async function getColaboradorNomeFromId(colaboradorId) {
   return null;
 }
 
-async function resolveColaboradorNome(req) {
-  if (req.query.colaborador) return req.query.colaborador;
-  if (req.query.colaboradorId) {
-    const nome = await getColaboradorNomeFromId(req.query.colaboradorId);
-    if (nome) return nome;
+// ← recebe o objeto query (não o req) e normaliza o nome
+async function resolveColaboradorNome(query) {
+  const raw = query.colaborador;
+  if (raw) return normalize(raw);
+  if (query.colaboradorId) {
+    const nome = await getColaboradorNomeFromId(query.colaboradorId);
+    if (nome) return normalize(nome);
   }
   return null;
 }
@@ -105,25 +107,98 @@ function normalizeMode(rawMode) {
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
+// PRESETS DE PERÍODO — chaves canônicas p/ hit entre usuários e entre dias
+// ═════════════════════════════════════════════════════════════════════════════
+// Retorna { start, end } no formato YYYY-MM-DD, semântica [start, end):
+// end sempre é o dia seguinte ao último dia incluído.
+// `range` tem prioridade sobre `start`/`end` explícitos.
+function resolveRange(query) {
+  const range = String(query.range || '').toLowerCase();
+  if (!range) return null;
+
+  const now = new Date();
+  const pad = n => String(n).padStart(2, '0');
+  const iso = d => `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`;
+
+  if (range === 'this_month') {
+    const y = now.getUTCFullYear(), m = now.getUTCMonth();
+    return {
+      start: iso(new Date(Date.UTC(y, m, 1))),
+      end:   iso(new Date(Date.UTC(y, m + 1, 1))),
+    };
+  }
+  if (range === 'last_7d') {
+    const y = now.getUTCFullYear(), m = now.getUTCMonth(), d = now.getUTCDate();
+    return {
+      start: iso(new Date(Date.UTC(y, m, d - 6))),
+      end:   iso(new Date(Date.UTC(y, m, d + 1))),
+    };
+  }
+  if (range === 'last_30d') {
+    const y = now.getUTCFullYear(), m = now.getUTCMonth(), d = now.getUTCDate();
+    return {
+      start: iso(new Date(Date.UTC(y, m, d - 29))),
+      end:   iso(new Date(Date.UTC(y, m, d + 1))),
+    };
+  }
+  if (range === 'this_quarter') {
+    const y = now.getUTCFullYear();
+    const q = Math.floor(now.getUTCMonth() / 3);
+    return {
+      start: iso(new Date(Date.UTC(y, q * 3, 1))),
+      end:   iso(new Date(Date.UTC(y, q * 3 + 3, 1))),
+    };
+  }
+  return null;
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// ETag + 304 — corta tráfego de resposta para clientes que revalidam
+// ═════════════════════════════════════════════════════════════════════════════
+function sendWithEtag(req, res, payload, cacheControl = 'private, max-age=0, must-revalidate') {
+  const body = JSON.stringify(payload);
+  const etag = '"' + createHash('md5').update(body).digest('hex') + '"';
+  res.set('ETag', etag);
+  res.set('Cache-Control', cacheControl);
+  if (req.headers['if-none-match'] === etag) {
+    return res.status(304).end();
+  }
+  res.type('application/json').send(body);
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Parse de paginação (usado em /demanda-*)
+// ═════════════════════════════════════════════════════════════════════════════
+function parsePagination(query, { defaultLimit = 200, maxLimit = 2000 } = {}) {
+  const page = Math.max(1, parseInt(query.page, 10) || 1);
+  const limit = Math.min(maxLimit, Math.max(1, parseInt(query.limit, 10) || defaultLimit));
+  return { page, limit, offset: (page - 1) * limit };
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
 // ROTAS
 // ═════════════════════════════════════════════════════════════════════════════
 
 // ─── EMITIDOS ────────────────────────────────────────────────────────────────
 router.get('/emitidos', requireAuth, async (req, res) => {
   try {
-    const { start, end, equipe, produto, granularity, mode } = req.query;
-    if (!start || !end) return res.status(400).json({ success: false, error: 'start e end obrigatórios' });
+    const preset = resolveRange(req.query);
+    const start = preset?.start ?? req.query.start;
+    const end   = preset?.end   ?? req.query.end;
+    const { equipe, produto, granularity, mode } = req.query;
 
+    if (!start || !end) {
+      return res.status(400).json({ success: false, error: 'start e end obrigatórios (ou use ?range=)' });
+    }
     const modeNorm = normalizeMode(mode);
     if (!modeNorm) {
       return res.status(400).json({ success: false, error: "mode deve ser 'producao' ou 'safra'" });
     }
 
-    const colaboradorNome = await resolveColaboradorNome(req);
-
+    const colaboradorNome = await resolveColaboradorNome(req.query);
     const rows = await loadEmitidos({ start, end, equipe, produto, granularity, mode: modeNorm });
 
-    res.json({
+    sendWithEtag(req, res, {
       success: true,
       mode: modeNorm,
       data: applyColaboradorFilter(rows, colaboradorNome, ['colaborador']),
@@ -137,19 +212,23 @@ router.get('/emitidos', requireAuth, async (req, res) => {
 // ─── ASSINADOS ───────────────────────────────────────────────────────────────
 router.get('/assinados', requireAuth, async (req, res) => {
   try {
-    const { start, end, equipe, produto, granularity, mode } = req.query;
-    if (!start || !end) return res.status(400).json({ success: false, error: 'start e end obrigatórios' });
+    const preset = resolveRange(req.query);
+    const start = preset?.start ?? req.query.start;
+    const end   = preset?.end   ?? req.query.end;
+    const { equipe, produto, granularity, mode } = req.query;
 
+    if (!start || !end) {
+      return res.status(400).json({ success: false, error: 'start e end obrigatórios (ou use ?range=)' });
+    }
     const modeNorm = normalizeMode(mode);
     if (!modeNorm) {
       return res.status(400).json({ success: false, error: "mode deve ser 'producao' ou 'safra'" });
     }
 
-    const colaboradorNome = await resolveColaboradorNome(req);
-
+    const colaboradorNome = await resolveColaboradorNome(req.query);
     const rows = await loadAssinados({ start, end, equipe, produto, granularity, mode: modeNorm });
 
-    res.json({
+    sendWithEtag(req, res, {
       success: true,
       mode: modeNorm,
       data: applyColaboradorFilter(rows, colaboradorNome, ['colaborador']),
@@ -163,12 +242,18 @@ router.get('/assinados', requireAuth, async (req, res) => {
 // ─── ASSINADOS DIÁRIO POR EQUIPE ─────────────────────────────────────────────
 router.get('/assinados-diario-por-equipe', requireAuth, async (req, res) => {
   try {
-    const { inicio, fim, equipe } = req.query;
-    if (!inicio || !fim) return res.status(400).json({ success: false, error: 'inicio e fim obrigatórios' });
+    const preset = resolveRange(req.query);
+    const inicio = preset?.start ?? req.query.inicio;
+    const fim    = preset?.end   ?? req.query.fim;
+    const { equipe } = req.query;
+
+    if (!inicio || !fim) {
+      return res.status(400).json({ success: false, error: 'inicio e fim obrigatórios (ou use ?range=)' });
+    }
 
     const rows = await loadAssinadosDiarioPorEquipe({ inicio, fim, equipe });
 
-    res.json({ success: true, data: rows });
+    sendWithEtag(req, res, { success: true, data: rows });
   } catch (err) {
     console.error('Erro em /assinados-diario-por-equipe:', err);
     res.status(500).json({ success: false, error: err.message });
@@ -178,12 +263,17 @@ router.get('/assinados-diario-por-equipe', requireAuth, async (req, res) => {
 // ─── ASSINADOS DIÁRIO POR COLABORADOR ────────────────────────────────────────
 router.get('/assinados-diario-colaborador', requireAuth, async (req, res) => {
   try {
-    const { inicio, fim } = req.query;
-    if (!inicio || !fim) return res.status(400).json({ success: false, error: 'inicio e fim obrigatórios' });
+    const preset = resolveRange(req.query);
+    const inicio = preset?.start ?? req.query.inicio;
+    const fim    = preset?.end   ?? req.query.fim;
+
+    if (!inicio || !fim) {
+      return res.status(400).json({ success: false, error: 'inicio e fim obrigatórios (ou use ?range=)' });
+    }
 
     const rows = await loadAssinadosDiarioColaborador({ inicio, fim });
 
-    res.json({ success: true, data: rows });
+    sendWithEtag(req, res, { success: true, data: rows });
   } catch (err) {
     console.error('Erro em /assinados-diario-colaborador:', err);
     res.status(500).json({ success: false, error: err.message });
@@ -193,20 +283,23 @@ router.get('/assinados-diario-colaborador', requireAuth, async (req, res) => {
 // ─── PROTOCOLADOS ────────────────────────────────────────────────────────────
 router.get('/protocolados', requireAuth, async (req, res) => {
   try {
-    const { start, end, equipe, produto, granularity, mode } = req.query;
-    console.log('[PROTOCOLADOS] Recebido:', { start, end, mode });
-    if (!start || !end) return res.status(400).json({ success: false, error: 'start e end obrigatórios' });
+    const preset = resolveRange(req.query);
+    const start = preset?.start ?? req.query.start;
+    const end   = preset?.end   ?? req.query.end;
+    const { equipe, produto, granularity, mode } = req.query;
 
+    if (!start || !end) {
+      return res.status(400).json({ success: false, error: 'start e end obrigatórios (ou use ?range=)' });
+    }
     const modeNorm = normalizeMode(mode);
     if (!modeNorm) {
       return res.status(400).json({ success: false, error: "mode deve ser 'producao' ou 'safra'" });
     }
 
-    const colaboradorNome = await resolveColaboradorNome(req);
-
+    const colaboradorNome = await resolveColaboradorNome(req.query);
     const rows = await loadProtocolados({ start, end, equipe, produto, granularity, mode: modeNorm });
 
-    res.json({
+    sendWithEtag(req, res, {
       success: true,
       mode: modeNorm,
       data: applyColaboradorFilter(rows, colaboradorNome, ['colaborador']),
@@ -220,19 +313,23 @@ router.get('/protocolados', requireAuth, async (req, res) => {
 // ─── GANHOS ──────────────────────────────────────────────────────────────────
 router.get('/ganhos', requireAuth, async (req, res) => {
   try {
-    const { start, end, equipe, produto, granularity, demanda, mode } = req.query;
-    if (!start || !end) return res.status(400).json({ success: false, error: 'start e end obrigatórios' });
+    const preset = resolveRange(req.query);
+    const start = preset?.start ?? req.query.start;
+    const end   = preset?.end   ?? req.query.end;
+    const { equipe, produto, granularity, demanda, mode } = req.query;
 
+    if (!start || !end) {
+      return res.status(400).json({ success: false, error: 'start e end obrigatórios (ou use ?range=)' });
+    }
     const modeNorm = normalizeMode(mode);
     if (!modeNorm) {
       return res.status(400).json({ success: false, error: "mode deve ser 'producao' ou 'safra'" });
     }
 
-    const colaboradorNome = await resolveColaboradorNome(req);
-
+    const colaboradorNome = await resolveColaboradorNome(req.query);
     const rows = await loadGanhos({ start, end, equipe, produto, granularity, demanda, mode: modeNorm });
 
-    res.json({
+    sendWithEtag(req, res, {
       success: true,
       mode: modeNorm,
       data: applyColaboradorFilter(rows, colaboradorNome, ['colaborador']),
@@ -246,13 +343,22 @@ router.get('/ganhos', requireAuth, async (req, res) => {
 // ─── PERDIDOS ────────────────────────────────────────────────────────────────
 router.get('/perdidos', requireAuth, async (req, res) => {
   try {
-    const { start, end, equipe, produto, granularity } = req.query;
-    if (!start || !end) return res.status(400).json({ success: false, error: 'start e end obrigatórios' });
-    const colaboradorNome = await resolveColaboradorNome(req);
+    const preset = resolveRange(req.query);
+    const start = preset?.start ?? req.query.start;
+    const end   = preset?.end   ?? req.query.end;
+    const { equipe, produto, granularity } = req.query;
 
+    if (!start || !end) {
+      return res.status(400).json({ success: false, error: 'start e end obrigatórios (ou use ?range=)' });
+    }
+
+    const colaboradorNome = await resolveColaboradorNome(req.query);
     const rows = await loadPerdidos({ start, end, equipe, produto, granularity });
 
-    res.json({ success: true, data: applyColaboradorFilter(rows, colaboradorNome, ['colaborador']) });
+    sendWithEtag(req, res, {
+      success: true,
+      data: applyColaboradorFilter(rows, colaboradorNome, ['colaborador']),
+    });
   } catch (err) {
     console.error('Erro em /perdidos:', err);
     res.status(500).json({ success: false, error: err.message });
@@ -262,20 +368,27 @@ router.get('/perdidos', requireAuth, async (req, res) => {
 // ─── LEADS RECEBIDOS ─────────────────────────────────────────────────────────
 router.get('/leads-recebidos', requireAuth, async (req, res) => {
   try {
-    const { start, end, equipe, produto, granularity } = req.query;
-    if (!start || !end) return res.status(400).json({ success: false, error: 'start e end obrigatórios' });
-    const colaboradorNome = await resolveColaboradorNome(req);
+    const preset = resolveRange(req.query);
+    const start = preset?.start ?? req.query.start;
+    const end   = preset?.end   ?? req.query.end;
+    const { equipe, produto, granularity } = req.query;
+
+    if (!start || !end) {
+      return res.status(400).json({ success: false, error: 'start e end obrigatórios (ou use ?range=)' });
+    }
+
+    const colaboradorNome = await resolveColaboradorNome(req.query);
 
     if (granularity) {
       const rows = await loadLeadsRecebidosGran({ start, end, equipe, produto, granularity });
-      return res.json({
+      return sendWithEtag(req, res, {
         success: true,
         data: applyColaboradorFilter(rows, colaboradorNome, ['colaborador']),
       });
     }
 
     const rows = await loadLeadsRecebidosAgg({ start, end, equipe, produto });
-    return res.json({
+    return sendWithEtag(req, res, {
       success: true,
       data: applyColaboradorFilter(rows, colaboradorNome, ['colaborador']),
     });
@@ -288,8 +401,14 @@ router.get('/leads-recebidos', requireAuth, async (req, res) => {
 // ─── LIGAÇÕES ────────────────────────────────────────────────────────────────
 router.get('/ligacoes', requireAuth, async (req, res) => {
   try {
-    const { start, end, equipe, colaborador, granularity } = req.query;
-    if (!start || !end) return res.status(400).json({ success: false, error: 'start e end obrigatórios' });
+    const preset = resolveRange(req.query);
+    const start = preset?.start ?? req.query.start;
+    const end   = preset?.end   ?? req.query.end;
+    const { equipe, colaborador, granularity } = req.query;
+
+    if (!start || !end) {
+      return res.status(400).json({ success: false, error: 'start e end obrigatórios (ou use ?range=)' });
+    }
 
     let rows = await loadLigacoes({ start, end, granularity });
 
@@ -299,7 +418,7 @@ router.get('/ligacoes', requireAuth, async (req, res) => {
     }
     rows = applyColaboradorFilter(rows, colaborador, ['colaborador', 'agent_name']);
 
-    res.json({ success: true, data: rows });
+    sendWithEtag(req, res, { success: true, data: rows });
   } catch (err) {
     console.error('Erro em /ligacoes:', err);
     res.status(500).json({ success: false, error: err.message });
@@ -308,8 +427,14 @@ router.get('/ligacoes', requireAuth, async (req, res) => {
 
 router.get('/ligacoes/tabulacoes', requireAuth, async (req, res) => {
   try {
-    const { start, end, equipe, colaborador, categoria } = req.query;
-    if (!start || !end) return res.status(400).json({ success: false, error: 'start e end obrigatórios' });
+    const preset = resolveRange(req.query);
+    const start = preset?.start ?? req.query.start;
+    const end   = preset?.end   ?? req.query.end;
+    const { equipe, colaborador, categoria } = req.query;
+
+    if (!start || !end) {
+      return res.status(400).json({ success: false, error: 'start e end obrigatórios (ou use ?range=)' });
+    }
 
     let filtered = await loadLigacoesTabulacoes({ start, end, categoria });
 
@@ -328,7 +453,7 @@ router.get('/ligacoes/tabulacoes', requireAuth, async (req, res) => {
       .map(([tabulacao, total]) => ({ tabulacao, total }))
       .sort((a, b) => b.total - a.total || a.tabulacao.localeCompare(b.tabulacao));
 
-    res.json({ success: true, data });
+    sendWithEtag(req, res, { success: true, data });
   } catch (err) {
     console.error('Erro em /ligacoes/tabulacoes:', err);
     res.status(err.status || 500).json({ success: false, error: err.message });
@@ -337,8 +462,14 @@ router.get('/ligacoes/tabulacoes', requireAuth, async (req, res) => {
 
 router.get('/ligacoes-produtivas', requireAuth, async (req, res) => {
   try {
-    const { start, end, equipe, colaborador } = req.query;
-    if (!start || !end) return res.status(400).json({ success: false, error: 'start e end obrigatórios' });
+    const preset = resolveRange(req.query);
+    const start = preset?.start ?? req.query.start;
+    const end   = preset?.end   ?? req.query.end;
+    const { equipe, colaborador } = req.query;
+
+    if (!start || !end) {
+      return res.status(400).json({ success: false, error: 'start e end obrigatórios (ou use ?range=)' });
+    }
 
     const rows = await loadLigacoesProdutivas({ start, end, equipe, colaborador });
 
@@ -352,13 +483,22 @@ router.get('/ligacoes-produtivas', requireAuth, async (req, res) => {
 // ─── LEADS POR ETAPA ─────────────────────────────────────────────────────────
 router.get('/leads/stages', requireAuth, async (req, res) => {
   try {
-    const { start, end, equipe, produto } = req.query;
-    if (!start || !end) return res.status(400).json({ success: false, error: 'start e end obrigatórios' });
-    const colaboradorNome = await resolveColaboradorNome(req);
+    const preset = resolveRange(req.query);
+    const start = preset?.start ?? req.query.start;
+    const end   = preset?.end   ?? req.query.end;
+    const { equipe, produto } = req.query;
 
+    if (!start || !end) {
+      return res.status(400).json({ success: false, error: 'start e end obrigatórios (ou use ?range=)' });
+    }
+
+    const colaboradorNome = await resolveColaboradorNome(req.query);
     const rows = await loadLeadsStages({ start, end, equipe, produto });
 
-    res.json({ success: true, data: applyColaboradorFilter(rows, colaboradorNome, ['colaborador']) });
+    sendWithEtag(req, res, {
+      success: true,
+      data: applyColaboradorFilter(rows, colaboradorNome, ['colaborador']),
+    });
   } catch (err) {
     console.error('Erro em /leads/stages:', err);
     res.status(500).json({ success: false, error: err.message });
@@ -367,8 +507,13 @@ router.get('/leads/stages', requireAuth, async (req, res) => {
 
 router.get('/leads/stages/catalog', requireAuth, async (req, res) => {
   try {
-    const { start, end } = req.query;
-    if (!start || !end) return res.status(400).json({ success: false, error: 'start e end obrigatórios' });
+    const preset = resolveRange(req.query);
+    const start = preset?.start ?? req.query.start;
+    const end   = preset?.end   ?? req.query.end;
+
+    if (!start || !end) {
+      return res.status(400).json({ success: false, error: 'start e end obrigatórios (ou use ?range=)' });
+    }
 
     const rows = await loadLeadsStagesCatalog({ start, end });
 
@@ -382,24 +527,77 @@ router.get('/leads/stages/catalog', requireAuth, async (req, res) => {
 // ─── PERFORMANCE SEMANAL ─────────────────────────────────────────────────────
 router.get('/weekly', requireAuth, async (req, res) => {
   try {
-    const { start, end } = req.query;
-    if (!start || !end) return res.status(400).json({ success: false, error: 'start e end obrigatórios' });
+    const preset = resolveRange(req.query);
+    const start = preset?.start ?? req.query.start;
+    const end   = preset?.end   ?? req.query.end;
+
+    if (!start || !end) {
+      return res.status(400).json({ success: false, error: 'start e end obrigatórios (ou use ?range=)' });
+    }
 
     try {
       const rows = await loadWeekly({ start, end });
-      return res.json({ success: true, data: rows });
+      return sendWithEtag(req, res, { success: true, data: rows });
     } catch (innerErr) {
       console.error('Erro em /weekly (fallback mock):', innerErr.message);
+      // ← em produção, propaga o erro real; mock só em dev
+      if (process.env.NODE_ENV === 'production') throw innerErr;
       const mock = [
         { semana: '2026-05-04', vendas: 0, meta: 5 },
         { semana: '2026-05-11', vendas: 0, meta: 5 },
         { semana: '2026-05-18', vendas: 0, meta: 5 },
         { semana: '2026-05-25', vendas: 0, meta: 5 },
       ];
-      return res.json({ success: true, data: mock });
+      return sendWithEtag(req, res, { success: true, data: mock, _mock: true });
     }
   } catch (err) {
     console.error('Erro em /weekly:', err);
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// ─── DASHBOARD — batch de métricas em 1 round-trip ───────────────────────────
+// Aceita start/end ou range, mais equipe/produto/mode/granularity.
+// Retorna { emitidos, assinados, ganhos, perdidos } em paralelo.
+// Reaproveita todas as entradas de cache existentes — não duplica carga no DB.
+router.post('/dashboard/metrics', requireAuth, async (req, res) => {
+  try {
+    const params = { ...(req.query || {}), ...(req.body || {}) };
+    const preset = resolveRange(params);
+    const start = preset?.start ?? params.start;
+    const end   = preset?.end   ?? params.end;
+    const { equipe, produto, granularity, mode } = params;
+
+    if (!start || !end) {
+      return res.status(400).json({ success: false, error: 'start e end obrigatórios (ou use range=)' });
+    }
+    const modeNorm = normalizeMode(mode);
+    if (!modeNorm) {
+      return res.status(400).json({ success: false, error: "mode deve ser 'producao' ou 'safra'" });
+    }
+
+    const colaboradorNome = await resolveColaboradorNome(params);
+
+    const [emitidos, assinados, ganhos, perdidos] = await Promise.all([
+      loadEmitidos  ({ start, end, equipe, produto, granularity, mode: modeNorm }),
+      loadAssinados ({ start, end, equipe, produto, granularity, mode: modeNorm }),
+      loadGanhos    ({ start, end, equipe, produto, granularity, mode: modeNorm }),
+      loadPerdidos  ({ start, end, equipe, produto, granularity }),
+    ]);
+
+    sendWithEtag(req, res, {
+      success: true,
+      mode: modeNorm,
+      start, end,
+      data: {
+        emitidos:  applyColaboradorFilter(emitidos,  colaboradorNome, ['colaborador']),
+        assinados: applyColaboradorFilter(assinados, colaboradorNome, ['colaborador']),
+        ganhos:    applyColaboradorFilter(ganhos,    colaboradorNome, ['colaborador']),
+        perdidos:  applyColaboradorFilter(perdidos,  colaboradorNome, ['colaborador']),
+      },
+    });
+  } catch (err) {
+    console.error('Erro em /dashboard/metrics:', err);
     res.status(500).json({ success: false, error: err.message });
   }
 });
@@ -408,12 +606,23 @@ router.get('/weekly', requireAuth, async (req, res) => {
 router.get('/demanda-atual', requireAuth, async (req, res) => {
   try {
     const { equipe, produto } = req.query;
-    const colaboradorNome = await resolveColaboradorNome(req);
+    const { page, limit, offset } = parsePagination(req.query);
+    const colaboradorNome = await resolveColaboradorNome(req.query);
 
     const rows = await loadDemanda({ tipo: 'atual', equipe, produto });
     const filtered = applyColaboradorFilter(rows, colaboradorNome, ['colaborador']);
 
-    res.json({ success: true, total: filtered.length, data: filtered });
+    const total = filtered.length;
+    const data = filtered.slice(offset, offset + limit);
+
+    sendWithEtag(req, res, {
+      success: true,
+      total,
+      page,
+      limit,
+      totalPages: Math.max(1, Math.ceil(total / limit)),
+      data,
+    });
   } catch (err) {
     console.error('Erro em /demanda-atual:', err);
     res.status(500).json({ success: false, error: err.message });
@@ -423,12 +632,23 @@ router.get('/demanda-atual', requireAuth, async (req, res) => {
 router.get('/demanda-reprimida', requireAuth, async (req, res) => {
   try {
     const { equipe, produto } = req.query;
-    const colaboradorNome = await resolveColaboradorNome(req);
+    const { page, limit, offset } = parsePagination(req.query);
+    const colaboradorNome = await resolveColaboradorNome(req.query);
 
     const rows = await loadDemanda({ tipo: 'reprimida', equipe, produto });
     const filtered = applyColaboradorFilter(rows, colaboradorNome, ['colaborador']);
 
-    res.json({ success: true, total: filtered.length, data: filtered });
+    const total = filtered.length;
+    const data = filtered.slice(offset, offset + limit);
+
+    sendWithEtag(req, res, {
+      success: true,
+      total,
+      page,
+      limit,
+      totalPages: Math.max(1, Math.ceil(total / limit)),
+      data,
+    });
   } catch (err) {
     console.error('Erro em /demanda-reprimida:', err);
     res.status(500).json({ success: false, error: err.message });
@@ -438,7 +658,7 @@ router.get('/demanda-reprimida', requireAuth, async (req, res) => {
 router.get('/demanda-resumo', requireAuth, async (req, res) => {
   try {
     const { equipe, produto } = req.query;
-    const colaboradorNome = await resolveColaboradorNome(req);
+    const colaboradorNome = await resolveColaboradorNome(req.query);
 
     const [atualRows, reprimidaRows] = await Promise.all([
       loadDemanda({ tipo: 'atual', equipe, produto }),
@@ -459,7 +679,7 @@ router.get('/demanda-resumo', requireAuth, async (req, res) => {
     const atual = applyColaboradorFilter(agg(atualRows), colaboradorNome, ['colaborador']);
     const reprimida = applyColaboradorFilter(agg(reprimidaRows), colaboradorNome, ['colaborador']);
 
-    res.json({
+    sendWithEtag(req, res, {
       success: true,
       data: {
         atual,

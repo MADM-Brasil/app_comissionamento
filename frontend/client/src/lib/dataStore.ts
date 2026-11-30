@@ -2,7 +2,7 @@
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
 import { formatCurrency as formatCurrencyUtil, formatPercent as formatPercentUtil } from './utils';
-import {
+import { 
   fetchEmitidos,
   fetchAssinados,
   fetchProtocolados,
