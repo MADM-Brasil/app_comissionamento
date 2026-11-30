@@ -12,7 +12,7 @@ const SUPERVISORES_SR_EMAILS = [
 function requireAuth(req, res, next) {
   if (!req.session.isAuthenticated || !req.session.userId) {
     return res.status(401).json({ success: false, error: 'Não autenticado' });
-  }
+  } 
   next();
 }
 

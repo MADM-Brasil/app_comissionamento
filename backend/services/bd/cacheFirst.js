@@ -1,5 +1,10 @@
 // backend/services/bd/cacheFirst.js
 // ─────────────────────────────────────────────────────────────────────────────
+// Cache-first com stale-while-revalidate + singleflight + L1 in-process.
+//
+// Este arquivo é o DONO do L1 quente. O cache.js mantém apenas um L1 de
+// emergência (populado quando o Redis degrada / circuit abre).
+// ─────────────────────────────────────────────────────────────────────────────
 import { gzip, gunzip } from 'node:zlib';
 import { promisify } from 'node:util';
 import { cacheGet, cacheDelete, cacheSetMany } from './cache.js';
@@ -12,24 +17,33 @@ const gunzipAsync = promisify(gunzip);
 const STALE_PREFIX = 'stale:';
 const DEFAULT_TTL_MS = 60_000;
 const DEFAULT_STALE_MS = 300_000;       // 5min
-const MIN_REFRESH_INTERVAL_MS = 5_000; 
+const MIN_REFRESH_INTERVAL_MS = 5_000;
 const MAX_REFRESH_TRACK_ENTRIES = 10_000;
 // Após sobrecarga do analytics, espera este tempo antes de tentar de novo em bg
 const OVERLOAD_BACKOFF_MS =
   Number(process.env.CACHE_FIRST_OVERLOAD_BACKOFF_MS) || 60_000; // 1min
 
 // ─── L1 (in-process) ─────────────────────────────────────────────────────────
-const L1_MAX_ENTRIES = 500;
+// L1 agora é o cache quente do processo — 500 estoura fácil com filtros
+// variados e múltiplos usuários simultâneos. 3000 cobre folgado.
+const L1_MAX_ENTRIES = 3000;
+// Cap por entrada: um agregado gigante não deve expulsar 50 entradas
+// pequenas e úteis. Acima disso, o valor vai só para o L2 (Redis).
+const L1_MAX_ENTRY_BYTES = 256 * 1024;
 const L1_DEFAULT_STALE_MS = 300_000;
 
-// ─── Limites configuráveis ───────────────────────────────────────────
+// ─── Limites configuráveis ───────────────────────────────────────────────────
+// 4MB: payload de range longo (ex.: daily de 90 dias) cabe no Redis
+// comprimido e é servido cross-process sem re-query.
 const MAX_L2_BYTES =
-  Number(process.env.CACHE_FIRST_MAX_L2_BYTES) || 1_000_000; 
+  Number(process.env.CACHE_FIRST_MAX_L2_BYTES) || 4_000_000;
 const FAST_SIZE_CHECK_THRESHOLD = 5000; // heurística rápida para arrays grandes
+// Sob carga, esperar 300ms por um GET lento é pior que desistir e ir ao
+// loader (singleflight + circuit breaker cuida do resto). 150ms é o teto.
 const CACHE_GET_FAST_TIMEOUT_MS =
-  Number(process.env.CACHE_FIRST_FAST_TIMEOUT_MS) || 300; // ms
+  Number(process.env.CACHE_FIRST_FAST_TIMEOUT_MS) || 150;
 
-// ─── Compressão para L2 (FIX 8) ──────────────────────────────────────────────
+// ─── Compressão para L2 ──────────────────────────────────────────────────────
 const L2_COMPRESS_ENABLED = process.env.CACHE_FIRST_L2_COMPRESS !== '0';
 // Acima disso nem tenta comprimir (evita travar CPU com payloads absurdos).
 const MAX_L2_COMPRESS_INPUT_BYTES =
@@ -60,6 +74,34 @@ const stats = {
   l2CompressFailures: 0,
   l2DecompressFailures: 0,
 };
+
+// ─── Estatísticas por prefixo de key (diagnóstico) ──────────────────────────
+// Ex.: prefixOf('v3:assinados:start=...') → 'assinados'
+const prefixStats = Object.create(null); // prefix → { hits, staleHits, misses, errors, loaderMs: [] }
+
+function prefixOf(key) {
+  const parts = String(key).split(':');
+  let i = 0;
+  if (parts[i] === 'stale') i++;
+  if (parts[i] && /^v\d+$/.test(parts[i])) i++;
+  return parts[i] || 'other';
+}
+
+function bumpBucket(prefix, kind, loaderMs) {
+  let b = prefixStats[prefix];
+  if (!b) {
+    b = { hits: 0, staleHits: 0, misses: 0, errors: 0, loaderMs: [] };
+    prefixStats[prefix] = b;
+  }
+  if (kind === 'hit')        b.hits++;
+  else if (kind === 'stale') b.staleHits++;
+  else if (kind === 'miss')  b.misses++;
+  else if (kind === 'error') b.errors++;
+  if (typeof loaderMs === 'number') {
+    b.loaderMs.push(loaderMs);
+    if (b.loaderMs.length > 1000) b.loaderMs.shift(); // janela deslizante
+  }
+}
 
 // ─── Helpers internos ────────────────────────────────────────────────────────
 // Resultado vazio (sem linhas) — não deve virar cache "bom", senão
@@ -152,7 +194,15 @@ function l1Get(key) {
   };
 }
 
-function l1Set(key, value, ttlMs, staleMs) {
+function l1Set(key, value, ttlMs, staleMs, precomputedBytes = null) {
+  // cap por entrada: agregações gigantes vão só para o L2 (Redis).
+  // `precomputedBytes` evita estimateSize duplo no caminho de miss.
+  const approxBytes = precomputedBytes ?? estimateSize(value);
+  if (approxBytes > L1_MAX_ENTRY_BYTES) {
+    l1Cache.delete(key);
+    return;
+  }
+
   l1Cache.delete(key);
   l1Cache.set(key, {
     value,
@@ -172,8 +222,7 @@ function l1Invalidate(key) {
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
-// Size estimation — FIX 3
-// Estimativa rápida que evita JSON.stringify de payloads gigantes.
+// Size estimation — evita JSON.stringify de payloads gigantes
 // ═════════════════════════════════════════════════════════════════════════════
 function estimateSize(value) {
   if (value == null) return 0;
@@ -194,13 +243,12 @@ function estimateSize(value) {
       if (rows.length > FAST_SIZE_CHECK_THRESHOLD) {
         const sampleSize = Math.min(100, rows.length);
         const sampleBytes = JSON.stringify(rows.slice(0, sampleSize)).length;
-        return Math.round((sampleBytes / sampleSize) * rows.length) + 200; 
+        return Math.round((sampleBytes / sampleSize) * rows.length) + 200;
       }
     }
 
     return JSON.stringify(value).length;
   } catch {
-
     return Infinity;
   }
 }
@@ -217,17 +265,14 @@ function isCompressedEnvelope(v) {
   );
 }
 
-/**
- * Comprime o valor para caber em L2.
- * @returns {Promise<{ envelope: object, rawBytes: number, l2Bytes: number } | null>}
- *          null se não couber mesmo comprimido.
- */
 async function compressForL2(value, key) {
   if (!L2_COMPRESS_ENABLED) return null;
   try {
     const json = JSON.stringify(value);
     if (json == null || json.length > MAX_L2_COMPRESS_INPUT_BYTES) return null;
-    const buf = await gzipAsync(json, { level: 6 });
+    // nível 1: ~3-5× mais rápido que nível 6. JSON comprime bem mesmo assim,
+    // e a compressão fica no caminho do miss (usuário esperando a resposta).
+    const buf = await gzipAsync(json, { level: 1 });
     const data = buf.toString('base64');
     // +60B do envelope JSON
     const l2Bytes = data.length + 60;
@@ -263,7 +308,7 @@ async function decodeFromL2(v, key) {
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
-// Fast-fail cacheGet 
+// Fast-fail cacheGet
 // ═════════════════════════════════════════════════════════════════════════════
 async function cacheGetSafe(key) {
   let timeoutId;
@@ -281,7 +326,6 @@ async function cacheGetSafe(key) {
       stats.fastTimeouts++;
       return null;
     }
-    // FIX 8: descomprime envelopes gzip gravados por loadAndCache
     return await decodeFromL2(result, key);
   } catch {
     return null;
@@ -299,10 +343,13 @@ function loadAndCache(key, loader, opts, meta = { background: false }) {
   return singleflight(`fetch:${key}`, async () => {
     try {
       // meta.background=true permite ao loader usar priority 'low'
+      const t0 = Date.now();
       const value = await loader(meta);
-      l1Set(key, value, ttlMs, staleMs);
-      let l2Value = value;
+      bumpBucket(prefixOf(key), 'loader', Date.now() - t0);
+
       const size = estimateSize(value);
+      l1Set(key, value, ttlMs, staleMs, size);
+      let l2Value = value;
       if (size > MAX_L2_BYTES) {
         const compressed = await compressForL2(value, key);
         if (compressed?.envelope) {
@@ -349,6 +396,7 @@ function loadAndCache(key, loader, opts, meta = { background: false }) {
       return value;
     } catch (err) {
       stats.loaderErrors++;
+      bumpBucket(prefixOf(key), 'error');
       if (isOverload(err)) setOverloadBackoff(key);
       // Mantém o backoff ativo — próxima tentativa só após MIN_REFRESH_INTERVAL_MS
       throw err;
@@ -357,7 +405,7 @@ function loadAndCache(key, loader, opts, meta = { background: false }) {
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
-// Resolução interna 
+// Resolução interna
 // ═════════════════════════════════════════════════════════════════════════════
 function bgRefresh(key, loader, opts, label) {
   if (!shouldAttemptRefresh(key)) {
@@ -380,15 +428,19 @@ function bgRefresh(key, loader, opts, label) {
 }
 
 async function resolve(key, loader, opts) {
+  const prefix = prefixOf(key);
+
   // ── 0. L1 in-process (fast path) ───────────────────────────
   const l1 = l1Get(key);
   if (l1 && !isEmptyValue(l1.value)) {
     if (l1.isFresh) {
       stats.l1Hits++;
+      bumpBucket(prefix, 'hit');
       return { value: l1.value, source: 'l1' };
     }
     if (l1.isStale) {
       stats.l1StaleHits++;
+      bumpBucket(prefix, 'stale');
       // Stale-while-revalidate em L1: retorna já + refresh em background
       bgRefresh(key, loader, opts, 'L1-stale bg refresh');
       return { value: l1.value, source: 'l1-stale' };
@@ -399,6 +451,7 @@ async function resolve(key, loader, opts) {
   const fresh = await cacheGetSafe(key);
   if (fresh != null && !isEmptyValue(fresh)) {
     stats.freshHits++;
+    bumpBucket(prefix, 'hit');
     // Popula L1 para próximo request evitar Redis
     l1Set(key, fresh, opts.ttlMs, opts.staleMs);
     return { value: fresh, source: 'fresh' };
@@ -408,6 +461,7 @@ async function resolve(key, loader, opts) {
   const stale = await cacheGetSafe(staleKeyOf(key));
   if (stale != null && !isEmptyValue(stale)) {
     stats.staleHits++;
+    bumpBucket(prefix, 'stale');
     l1Set(key, stale, opts.ttlMs, opts.staleMs);
 
     bgRefresh(key, loader, opts, 'refresh bg');
@@ -417,6 +471,7 @@ async function resolve(key, loader, opts) {
 
   // ── 3. cache vazio: espera o loader (singleflight) ─────────
   stats.misses++;
+  bumpBucket(prefix, 'miss');
   try {
     const value = await loadAndCache(key, loader, opts);
     return { value, source: 'miss' };
@@ -455,13 +510,6 @@ async function resolve(key, loader, opts) {
  * @param {(meta?: { background: boolean }) => Promise<T>} loader
  * @param {{ ttlMs?: number, staleMs?: number }} [opts]
  * @returns {Promise<T>}
- *
- * @example
- *   const rows = await cacheFirst(
- *     metricCacheKey('emitidos', { start, end, equipe, produto }),
- *     () => loadEmitidos({ start, end, equipe, produto }),
- *     { ttlMs: 120_000, staleMs: 900_000 }
- *   );
  */
 export async function cacheFirst(key, loader, opts) {
   validate(key, loader);
@@ -526,9 +574,15 @@ export async function cacheInvalidate(key) {
   ]);
 }
 
-/**
- * Estatísticas para /health/warmup ou diagnóstico.
- */
+// ═════════════════════════════════════════════════════════════════════════════
+// Stats (hit ratio + p50/p95/p99 por prefixo de key)
+// ═════════════════════════════════════════════════════════════════════════════
+function pct(sorted, p) {
+  if (sorted.length === 0) return null;
+  const idx = Math.min(sorted.length - 1, Math.floor((p / 100) * sorted.length));
+  return Number(sorted[idx].toFixed(1));
+}
+
 export function cacheFirstStats() {
   const hits =
     stats.l1Hits +
@@ -537,17 +591,42 @@ export function cacheFirstStats() {
     stats.staleHits +
     stats.staleOverloadHits;
   const total = hits + stats.misses;
-
   const hitRatio = total > 0 ? Number((hits / total).toFixed(4)) : null;
+
+  const byPrefix = {};
+  for (const [prefix, b] of Object.entries(prefixStats)) {
+    const sorted = [...b.loaderMs].sort((a, z) => a - z);
+    const t = b.hits + b.staleHits + b.misses;
+    byPrefix[prefix] = {
+      hits: b.hits,
+      staleHits: b.staleHits,
+      misses: b.misses,
+      errors: b.errors,
+      hitRatio: t > 0 ? Number(((b.hits + b.staleHits) / t).toFixed(4)) : null,
+      loaderMs: {
+        p50: pct(sorted, 50),
+        p95: pct(sorted, 95),
+        p99: pct(sorted, 99),
+        count: sorted.length,
+      },
+    };
+  }
 
   return {
     ...stats,
     hitRatio,
     l1Size: l1Cache.size,
     l1MaxEntries: L1_MAX_ENTRIES,
+    l1MaxEntryBytes: L1_MAX_ENTRY_BYTES,
     trackedRefreshKeys: lastRefreshAttempt.size,
     overloadBackoffKeys: refreshBackoffUntil.size,
     totalRequests: total,
-    limits: { /* igual ao atual */ },
+    byPrefix,
+    limits: {
+      maxL2Bytes: MAX_L2_BYTES,
+      fastGetTimeoutMs: CACHE_GET_FAST_TIMEOUT_MS,
+      minRefreshIntervalMs: MIN_REFRESH_INTERVAL_MS,
+      overloadBackoffMs: OVERLOAD_BACKOFF_MS,
+    },
   };
 }
