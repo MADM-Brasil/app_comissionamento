@@ -271,6 +271,7 @@ export default function Funil() {
   const [loadingLeads, setLoadingLeads] = useState(false);
   const [leadsStageData, setLeadsStageData] = useState<{ colaborador: string; etapa_lead: string; total: number }[]>([]);
 
+  const reloadRequestRef = useRef(0);
   const lastFiltersRef = useRef(filters);
   const lastDatesRef = useRef({ start: currentStartDate, end: currentEndDate });
   const lastFetchLeads = useRef<number>(0);
@@ -314,8 +315,9 @@ export default function Funil() {
 
   const reloadData = useCallback(async (showRefreshing = false) => {
     if (!currentStartDate || !currentEndDate) return;
+    const requestId = ++reloadRequestRef.current;
     if (showRefreshing) setRefreshing(true);
-    else setLoading(true);
+    setLoading(true);
     setError(null);
 
     try {
@@ -341,6 +343,7 @@ export default function Funil() {
         }),
         loadWeeklyPerformanceData(),
       ]);
+      if (requestId !== reloadRequestRef.current) return;
 
       const dateRange = getChartDateRange(period, currentStartDate, currentEndDate);
       const now = Date.now();
@@ -367,6 +370,7 @@ export default function Funil() {
             produto: produtoApi,
             mode: FUNIL_MODE,
           });
+          if (requestId !== reloadRequestRef.current) return;
           const unitCollaborators = filters.unidadeId == null
             ? null
             : rawCollaborators.filter((c) => Number(c.unidadeId) === filters.unidadeId);
@@ -378,6 +382,7 @@ export default function Funil() {
             : stagesData);
           lastFetchLeads.current = Date.now();
         } catch (err) {
+          if (requestId !== reloadRequestRef.current) return;
           console.error("Erro ao buscar leads por etapa:", err);
           setLeadsStageData([]);
         } finally {
@@ -388,15 +393,28 @@ export default function Funil() {
       lastDatesRef.current = { start: currentStartDate, end: currentEndDate };
       lastFiltersRef.current = { ...filters };
     } catch (err: any) {
+      if (requestId !== reloadRequestRef.current) return;
       console.error("Erro ao recarregar dados do Funil:", err);
       setError(err.message || "Falha ao recarregar dados.");
     } finally {
-      if (showRefreshing) setRefreshing(false);
-      setLoading(false);
+      if (requestId === reloadRequestRef.current) {
+        if (showRefreshing) setRefreshing(false);
+        setLoading(false);
+      }
     }
   }, [currentStartDate, currentEndDate, period, filters, getEffectiveFilterParams, loadMetricsForPeriod, loadRawMetrics, loadWeeklyPerformanceData, leadsStageData.length]);
 
-  const handleFilterChange = useCallback((newFilters: typeof filters) => { setFilters(newFilters); }, []);
+  const handleFilterChange = useCallback((newFilters: typeof filters) => {
+    if (
+      filters.equipe === newFilters.equipe &&
+      filters.colaborador === newFilters.colaborador &&
+      String(filters.colaboradorId ?? "") === String(newFilters.colaboradorId ?? "") &&
+      filters.produto === newFilters.produto &&
+      filters.unidadeId === newFilters.unidadeId
+    ) return;
+    setLoading(true);
+    setFilters(newFilters);
+  }, [filters]);
   const handleRefresh = useCallback(async () => { await reloadData(true); }, [reloadData]);
 
   useEffect(() => {
@@ -550,7 +568,12 @@ export default function Funil() {
       />
 
       {loading && (
-        <div className="flex justify-center items-center py-4">
+        <div
+          className="fixed inset-0 z-[100] flex items-center justify-center bg-white"
+          role="status"
+          aria-live="polite"
+          aria-busy="true"
+        >
           <Loader2 className="w-5 h-5 animate-spin text-[#09175b]" />
           <span className="ml-2 text-sm text-gray-500">Carregando dados...</span>
         </div>

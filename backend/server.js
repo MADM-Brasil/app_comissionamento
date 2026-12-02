@@ -62,6 +62,7 @@ import { stopAllWarmup, getWarmupStatus } from './services/bd/warmup.js';
 import { singleflightSize, singleflightStats } from './services/bd/singleflight.js';
 import { cacheStats } from './services/bd/cache.js';
 import { cacheFirstStats } from './services/bd/cacheFirst.js';
+import { storageQuery } from './services/storageApi.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -622,7 +623,7 @@ app.get('/api/metricas-assessores', async (req, res) => {
     }
     query += ' ORDER BY email';
 
-    const result = await pool.query(query, params);
+    const result = await storageQuery(query, params);
     cacheSet(key, result.rows, 120_000);
     res.json({ success: true, data: result.rows });
   } catch (err) {
@@ -642,31 +643,6 @@ app.use('/api/suporte', suporteRouter);
 app.use('/api/notificacoes', notificacoesRoutes);
 app.use('/api/tabulacoes', tabulacoesRoutes);
 app.use('/api/discador', discadorRouter);
-
-// Cache de 5 min — chamado a cada navegação
-app.get('/api/admin/months', async (req, res) => {
-  try {
-    const cacheKey = 'admin-months';
-    const cached = cacheGet(cacheKey);
-    if (cached) {
-      return res.json({ success: true, data: cached, cached: true });
-    }
-    const result = await pool.query(
-      `SELECT DISTINCT data_metrica::date
-         FROM app_comissionamento.view_app_metricas_assessores
-        ORDER BY data_metrica DESC`
-    );
-    const months = result.rows.map((r) => {
-      const d = new Date(r.data_metrica);
-      return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-01`;
-    });
-    cacheSet(cacheKey, months, 5 * 60_000);
-    res.json({ success: true, data: months });
-  } catch (err) {
-    console.error('Erro ao buscar meses:', err);
-    res.status(500).json({ success: false, error: err.message });
-  }
-});
 
 // Invalidação manual do cache. Chame após operações que mudam
 // dados que alimentam o cache (movimentação de leads, edição de

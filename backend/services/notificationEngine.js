@@ -1,5 +1,5 @@
 // backend/services/notificationEngine.js
-import { pool } from './bd/db.js';
+import { storageQuery } from './storageApi.js';
 import { broadcastNotification } from '../routes/notificacoes.js';
 
 // Conjunto para evitar notificações duplicadas (chave = email|condicao|data)
@@ -44,7 +44,7 @@ export async function checkIncentiveNotifications() {
         AND c.cargo NOT IN ('supervisor', 'coordenador', 'administrativo', 'desativado')
         AND a.data_metrica::date = CURRENT_DATE
     `;
-    const usersResult = await pool.query(usersQuery);
+    const usersResult = await storageQuery(usersQuery);
     const users = usersResult.rows;
 
     if (users.length === 0) return; 
@@ -75,7 +75,7 @@ export async function checkIncentiveNotifications() {
       ) sub
       GROUP BY colaborador
     `;
-    const dailyMetricsResult = await pool.query(dailyMetricsQuery);
+    const dailyMetricsResult = await storageQuery(dailyMetricsQuery);
     const dailyMetricsMap = new Map();
     dailyMetricsResult.rows.forEach(row => {
       dailyMetricsMap.set(row.colaborador, {
@@ -92,7 +92,7 @@ export async function checkIncentiveNotifications() {
         AND status_assinatura = 'ASSINADO'
       GROUP BY responsavel_assinatura
     `;
-    const monthlyResult = await pool.query(monthlyAssinadosQuery, [monthStart, monthEnd]);
+    const monthlyResult = await storageQuery(monthlyAssinadosQuery, [monthStart, monthEnd]);
     const monthlyAssinadosMap = new Map();
     monthlyResult.rows.forEach(row => {
       monthlyAssinadosMap.set(row.colaborador, Number(row.assinados) || 0);
@@ -103,7 +103,7 @@ export async function checkIncentiveNotifications() {
       SELECT tipo, valor_comissao, faixa_min, faixa_max
       FROM app_comissionamento.tabela_comissoes
     `;
-    const faixasResult = await pool.query(faixasQuery);
+    const faixasResult = await storageQuery(faixasQuery);
     const faixas = faixasResult.rows;
 
     // 5. Avaliar cada usuário

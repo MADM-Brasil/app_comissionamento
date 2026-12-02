@@ -1,5 +1,5 @@
 import express from 'express';
-import db from '../services/bd/db.js';
+import { storageQuery } from '../services/storageApi.js';
 
 const router = express.Router();
 
@@ -18,7 +18,7 @@ function isValidDate(value) {
 }
 
 router.get('/nao-tabuladas', requireAuth, async (req, res) => {
-  const { start, end, equipe, colaborador } = req.query;
+  const { start, end, equipe, colaborador } = req.query; 
   if (!isValidDate(start) || !isValidDate(end) || end < start) {
     return res.status(400).json({
       success: false,
@@ -46,7 +46,7 @@ router.get('/nao-tabuladas', requireAuth, async (req, res) => {
   const selectionFilter = filters.length ? `AND ${filters.join(' AND ')}` : '';
 
   try {
-    const result = await db.query(
+    const result = await storageQuery(
       `SELECT
          COALESCE(NULLIF(TRIM(c.nome), ''), '(SEM NOME)') AS agente,
          COALESCE(NULLIF(TRIM(c.nome_equipe), ''), '(SEM EQUIPE)') AS supervisor,

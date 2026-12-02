@@ -1,15 +1,8 @@
 // backend/services/bd/db.js
 // ─────────────────────────────────────────────────────────────────────────────
-// Pools PostgreSQL separados por tipo de carga:
-//
-//   • pool            → API geral (login, colaboradores, campanhas, suporte)
-//   • analyticsPool   → metricLoaders.js (dashboard, comissões — lento)
-//   • sessionsPool    → PostgreSqlSessionStore (frequente, curto)
-//
-// Por que pools separados?
-//   Uma query lenta de métricas não pode consumir os slots que servem
-//   /api/auth/me, /suporte/* e movimentação de leads. Isolar evita que um
-//   pico de dashboard derrube o sistema inteiro.
+// Pool PostgreSQL da aplicação. Consultas de analytics são encaminhadas ao
+// MADM_armazenamento; autenticação, suporte e auditoria de sessões continuam
+// usando este pool.
 // ─────────────────────────────────────────────────────────────────────────────
 
 import pkg from 'pg';
@@ -94,60 +87,6 @@ pool.on('error', (err) => {
 });
 
 // ═════════════════════════════════════════════════════════════════════════════
-// POOL DE ANALYTICS — metricLoaders.js
-// ═════════════════════════════════════════════════════════════════════════════
-
-export const analyticsPool = new Pool({
-  ...dbConfig,
-  max: numericEnv('DB_ANALYTICS_POOL_MAX', 3),
-  idleTimeoutMillis: numericEnv('DB_ANALYTICS_IDLE_TIMEOUT_MS', 60_000),
-  connectionTimeoutMillis: numericEnv('DB_ANALYTICS_CONNECTION_TIMEOUT_MS', 5_000),
-  keepAlive: true,
-  keepAliveInitialDelayMillis: 10_000,
-  application_name: 'madm-analytics',
-  statement_timeout: numericEnv('DB_ANALYTICS_STATEMENT_TIMEOUT_MS', 20_000),
-  query_timeout: numericEnv('DB_ANALYTICS_QUERY_TIMEOUT_MS', 20_000),
-});
-
-analyticsPool.on('connect', (client) => {
-  if (LOG_CONNECTIONS) console.log('✅ [db:analytics] nova conexão');
-  client.on('error', (err) => {
-    if (LOG_CONNECTIONS) console.error('❌ [db:analytics] erro no cliente:', err.message);
-  });
-});
-
-analyticsPool.on('error', (err) => {
-  console.warn('[db:analytics] erro em conexão idle:', err?.message || err);
-});
-
-// ═════════════════════════════════════════════════════════════════════════════
-// POOL DE SESSIONS — PostgreSqlSessionStore
-// ═════════════════════════════════════════════════════════════════════════════
-
-export const sessionsPool = new Pool({
-  ...dbConfig,
-  max: numericEnv('DB_SESSIONS_POOL_MAX', 2),
-  idleTimeoutMillis: numericEnv('DB_SESSIONS_IDLE_TIMEOUT_MS', 30_000),
-  connectionTimeoutMillis: numericEnv('DB_SESSIONS_CONNECTION_TIMEOUT_MS', 10_000),
-  keepAlive: true,
-  keepAliveInitialDelayMillis: 10_000,
-  application_name: 'madm-sessions',
-  statement_timeout: numericEnv('DB_SESSIONS_STATEMENT_TIMEOUT_MS', 15_000),
-  query_timeout: numericEnv('DB_SESSIONS_QUERY_TIMEOUT_MS', 15_000),
-});
-
-sessionsPool.on('connect', (client) => {
-  if (LOG_CONNECTIONS) console.log('✅ [db:sessions] nova conexão');
-  client.on('error', (err) => {
-    if (LOG_CONNECTIONS) console.error('❌ [db:sessions] erro no cliente:', err.message);
-  });
-});
-
-sessionsPool.on('error', (err) => {
-  console.warn('[db:sessions] erro em conexão idle:', err?.message || err);
-});
-
-// ═════════════════════════════════════════════════════════════════════════════
 // HELPERS DE QUERY (named exports)
 // ═════════════════════════════════════════════════════════════════════════════
 
@@ -156,12 +95,6 @@ export const query = (text, params) => pool.query(text, params);
 
 /** Alias de `query` — só para deixar a intenção explícita em código novo. */
 export const mainQuery = query;
-
-/** Query no pool de analytics (metricLoaders.js). */
-export const analyticsQuery = (text, params) => analyticsPool.query(text, params);
-
-/** Query no pool de sessions (session store). */
-export const sessionsQuery = (text, params) => sessionsPool.query(text, params);
 
 // ═════════════════════════════════════════════════════════════════════════════
 // waitForDatabase
@@ -196,11 +129,7 @@ export async function waitForDatabase({
 // withPoolClient — conexão dedicada com timeout duro
 // ═════════════════════════════════════════════════════════════════════════════
 
-export async function withPoolClient(fn, { timeoutMs = 15_000, label = 'db', which = 'api' } = {}) {
-  const targetPool = which === 'analytics' ? analyticsPool
-                   : which === 'sessions'  ? sessionsPool
-                   : pool;
-
+export async function withPoolClient(fn, { timeoutMs = 15_000, label = 'db' } = {}) {
   let timer;
   const timeout = new Promise((_, reject) => {
     timer = setTimeout(() => {
@@ -209,7 +138,7 @@ export async function withPoolClient(fn, { timeoutMs = 15_000, label = 'db', whi
     if (timer.unref) timer.unref();
   });
 
-  const client = await Promise.race([targetPool.connect(), timeout]).finally(() => clearTimeout(timer));
+  const client = await Promise.race([pool.connect(), timeout]).finally(() => clearTimeout(timer));
 
   try {
     return await fn(client);
@@ -234,18 +163,6 @@ export function poolStats() {
       waiting: pool.waitingCount,
       max: pool.options.max,
     },
-    analytics: {
-      total: analyticsPool.totalCount,
-      idle: analyticsPool.idleCount,
-      waiting: analyticsPool.waitingCount,
-      max: analyticsPool.options.max,
-    },
-    sessions: {
-      total: sessionsPool.totalCount,
-      idle: sessionsPool.idleCount,
-      waiting: sessionsPool.waitingCount,
-      max: sessionsPool.options.max,
-    },
   };
 }
 
@@ -258,7 +175,7 @@ export async function pingDb(timeoutMs = 5000) {
   try {
     await withPoolClient(
       (c) => c.query('SELECT 1'),
-      { timeoutMs, label: 'ping', which: 'api' }
+      { timeoutMs, label: 'ping' }
     );
     return { ok: true, pool: 'api', ms: Date.now() - started };
   } catch (err) {
@@ -317,8 +234,6 @@ export async function closePool() {
   console.log('[db] encerrando pools...');
   const results = await Promise.allSettled([
     endWithTimeout(pool.end(), 'api'),
-    endWithTimeout(analyticsPool.end(), 'analytics'),
-    endWithTimeout(sessionsPool.end(), 'sessions'),
   ]);
   for (const r of results) {
     if (r.status === 'rejected') {
@@ -340,32 +255,12 @@ if (!boolEnv('DB_QUIET_BOOT', false)) {
     pool.options.statement_timeout,
     pool.options.query_timeout,
   );
-  console.log(
-    '[db] analytics max=%d idle=%dms conn=%dms stmt=%dms qry=%dms',
-    analyticsPool.options.max,
-    analyticsPool.options.idleTimeoutMillis,
-    analyticsPool.options.connectionTimeoutMillis,
-    analyticsPool.options.statement_timeout,
-    analyticsPool.options.query_timeout,
-  );
-  console.log(
-    '[db] sessions  max=%d idle=%dms conn=%dms stmt=%dms qry=%dms',
-    sessionsPool.options.max,
-    sessionsPool.options.idleTimeoutMillis,
-    sessionsPool.options.connectionTimeoutMillis,
-    sessionsPool.options.statement_timeout,
-    sessionsPool.options.query_timeout,
-  );
 }
 
 export default {
   pool,
-  analyticsPool,
-  sessionsPool,
   query,
   mainQuery,
-  analyticsQuery,
-  sessionsQuery,
   poolStats,
   pingDb,
   withPoolClient,

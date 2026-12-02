@@ -102,6 +102,7 @@ class AccessControl {
       'felipe.uzuelli@madmbrasil.com.br',
       'bianca.ferreira@madmbrasil.com.br',
       'irene.silva@madmbrasil.com.br',
+      'bruno.cruz@madmbrasil.com.br'
     ];
     this.FULL_ACCESS_EMAILS_SET = new Set(
       this.FULL_ACCESS_EMAILS.map((e) => this.normalize(e))

@@ -11,8 +11,9 @@
 // ────────────────────────────────────────────────────────────────
 
 import { createHash } from 'node:crypto';
-import db from './db.js';
+import { storageAnalyticsPool } from '../storageApi.js';
 import { cached } from './inteComerceCache.js';
+import { withAnalyticsPermit } from './analyticsSemaphore.js';
 import {
   loadAssinadosTotal,
   loadGanhos,
@@ -351,14 +352,11 @@ async function fetchEmailsForScope(params) {
     if (params.unidade_id != null) { filters.push(`unidade_id = $${idx++}`); values.push(Number(params.unidade_id)); }
   }
   if (filters.length === 0) return [];
-  const client = await db.pool.connect();
-  try {
-    const { rows } = await client.query(
+  const { rows } = await withAnalyticsPermit(() => storageAnalyticsPool.query(
       `SELECT DISTINCT LOWER(TRIM(email)) AS email FROM core.view_app_colaboradores WHERE ${filters.join(' AND ')} AND email IS NOT NULL AND TRIM(email) <> ''`,
       values,
-    );
-    return rows.map((r) => r.email).filter(Boolean);
-  } finally { client.release(); }
+  ));
+  return rows.map((r) => r.email).filter(Boolean);
 }
 
 async function resolveHubSpotOwnerIds(params) {
@@ -677,7 +675,7 @@ function buildAttributions(history, deal, collaborators, now) {
     const firstWork = stageChanges.find((r) => {
       const at = timestamp(r.data_movimentacao);
       return at > episode.receivedAt && at < episode.endAt && ['6650','6651','6652','6656'].includes(String(r.etapa_nova_id));
-    });
+    }); 
     episode.workedAt = firstWork ? timestamp(firstWork.data_movimentacao) : null;
   }
 
@@ -699,14 +697,18 @@ function buildAttributions(history, deal, collaborators, now) {
 }
 
 
-async function loadRawEvents({ inicio, fim_exclusivo, produto, mode }) {
+async function loadRawEvents(params) {
+  return withAnalyticsPermit(() => loadRawEventsFromDatabase(params));
+}
+
+async function loadRawEventsFromDatabase({ inicio, fim_exclusivo, produto, mode }) {
   const useViews = PRODUCTION_MODES.has(mode);
   const bounds = periodBounds(inicio, fim_exclusivo);
   const dataInicio = inicio;
   const dataFimInclusive = new Date(Date.parse(`${fim_exclusivo}T00:00:00Z`) - 86_400_000).toISOString().slice(0, 10);
 
-  const client = await db.pool.connect();
-  let releaseError;
+  let client;
+  let queryError;
   try {
     // ▼ PATCH 1.4 — fase 0: leituras estáticas via pool, em paralelo REAL ──
     // Tudo que não depende do snapshot da transação é resolvido aqui, em
@@ -718,12 +720,12 @@ async function loadRawEvents({ inicio, fim_exclusivo, produto, mode }) {
       collaboratorRows,
       productIds,
     ] = await Promise.all([
-      db.pool.query('SELECT CURRENT_TIMESTAMP AS as_of'),
-      getDesqStageIds(db.pool),
-      getEmContatoStageIds(db.pool),
-      getCollaborators(db.pool),
+      storageAnalyticsPool.query('SELECT CURRENT_TIMESTAMP AS as_of'),
+      getDesqStageIds(storageAnalyticsPool),
+      getEmContatoStageIds(storageAnalyticsPool),
+      getCollaborators(storageAnalyticsPool),
       produto
-        ? db.pool.query(
+        ? storageAnalyticsPool.query(
             `SELECT produto_id::text FROM core.produtos
              WHERE LOWER(TRIM(nome_produto)) = ANY($1::text[])`,
             [(PRODUCT_VARIANTS[produto] || [produto]).map((n) => n.trim().toLowerCase())],
@@ -746,6 +748,7 @@ async function loadRawEvents({ inicio, fim_exclusivo, produto, mode }) {
     // ▲ fim patch 1.4
 
     // Fase 1 — transação com snapshot consistente só para os reads dependentes
+    client = await storageAnalyticsPool.connect();
     await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
     await client.query(`SET LOCAL statement_timeout = '${STATEMENT_TIMEOUT_MS}ms'`);
     await client.query("SELECT set_config('work_mem', $1, true)", [WORK_MEM]);
@@ -1286,9 +1289,23 @@ async function loadRawEvents({ inicio, fim_exclusivo, produto, mode }) {
     const collaboratorNames = new Map(collaboratorResult.rows.map((r) => [r.colaborador_id, r.nome]));
     return { asOf, events, deals, episodesByDeal: allEpisodeGroups, collaboratorNames, desqStageIds, emContatoStageIds };
   } catch (error) {
-    try { await client.query('ROLLBACK'); } catch (e) { releaseError = e; }
+    queryError = error;
+    if (client) {
+      try { await client.query('ROLLBACK'); } catch (rollbackError) {
+        console.error('[inte-comerce] falha ao reverter consulta remota:', rollbackError.message);
+      }
+    }
     throw error;
-  } finally { client.release(releaseError); }
+  } finally {
+    if (client) {
+      try {
+        await client.release();
+      } catch (releaseError) {
+        if (!queryError) throw releaseError;
+        console.error('[inte-comerce] falha ao encerrar sessão remota:', releaseError.message);
+      }
+    }
+  }
 }
 
 // ▼ PATCH 1.1 — remover colaborador_ids_escopo da chave de cache ────

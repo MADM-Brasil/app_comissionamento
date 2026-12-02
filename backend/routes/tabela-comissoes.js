@@ -1,6 +1,6 @@
 // backend/routes/tabela-comissoes.js
 import express from 'express';
-import db from '../services/bd/db.js';
+import { storageQuery } from '../services/storageApi.js';
 
 const router = express.Router();
 
@@ -19,7 +19,7 @@ router.get('/', requireAuth, async (req, res) => {
       FROM app_comissionamento.vw_tabela_comissoes
       ORDER BY tipo, faixa_min
     `;
-    const result = await db.query(query);
+    const result = await storageQuery(query);
     
     res.json({ success: true, data: result.rows });
   } catch (err) {

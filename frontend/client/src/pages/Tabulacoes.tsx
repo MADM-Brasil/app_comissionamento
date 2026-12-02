@@ -1,5 +1,5 @@
 // src/pages/Tabulacoes.tsx
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import DashboardLayout from "@/components/DashboardLayout";
 import FilterBar from "@/components/FilterBar";
 import { useAppStore } from "@/lib/dataStore";
@@ -195,6 +195,7 @@ export default function Tabulacoes() {
   const [rows, setRows] = useState<NaoTabuladaRow[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const requestIdRef = useRef(0);
 
   // Operacional
   const [supFilter, setSupFilter] = useState<string>("");
@@ -205,6 +206,7 @@ export default function Tabulacoes() {
   // ── Carregamento (sempre que o período, equipe ou colaborador muda)
   const reload = useCallback(async () => {
     if (!currentStartDate || !currentEndDate) return;
+    const requestId = ++requestIdRef.current;
     setLoading(true);
     setError(null);
     try {
@@ -216,6 +218,7 @@ export default function Tabulacoes() {
         equipe: filters.equipe !== "todas" ? filters.equipe : undefined,
         colaborador: filters.colaborador !== "todos" ? filters.colaborador : undefined,
       });
+      if (requestId !== requestIdRef.current) return;
       if (filters.unidadeId == null) {
         setRows(data);
       } else {
@@ -227,11 +230,12 @@ export default function Tabulacoes() {
         setRows(data.filter((row) => allowedNames.has(row.agente.trim().toLocaleLowerCase())));
       }
     } catch (err: unknown) {
+      if (requestId !== requestIdRef.current) return;
       console.error("Erro ao carregar tabulações:", err);
       setError(err instanceof Error ? err.message : "Falha ao carregar dados.");
       setRows([]);
     } finally {
-      setLoading(false);
+      if (requestId === requestIdRef.current) setLoading(false);
     }
   }, [currentStartDate, currentEndDate, filters.equipe, filters.colaborador, filters.unidadeId, collaborators]);
 
@@ -241,6 +245,7 @@ export default function Tabulacoes() {
 
   const handleFilterChange = useCallback(
     (raw: { equipe: string; colaborador: string; produto: string; unidadeId?: number }) => {
+      setLoading(true);
       setFilters((prev) => {
         if (prev.equipe === raw.equipe && prev.colaborador === raw.colaborador && prev.unidadeId === raw.unidadeId) return prev;
         return { equipe: raw.equipe, colaborador: raw.colaborador, unidadeId: raw.unidadeId };
@@ -361,7 +366,12 @@ export default function Tabulacoes() {
       )}
 
       {loading && (
-        <div className="mb-4 flex items-center gap-2 text-xs text-[#64748b]">
+        <div
+          className="fixed inset-0 z-[100] flex items-center justify-center gap-2 bg-white text-xs text-[#64748b]"
+          role="status"
+          aria-live="polite"
+          aria-busy="true"
+        >
           <Loader2 className="w-4 h-4 animate-spin" /> Carregando tabulações…
         </div>
       )}

@@ -1,11 +1,12 @@
 // backend/services/bd/analyticsSemaphore.js
-import { analyticsQuery as rawQuery } from './db.js';
+import { storageQuery as rawQuery } from '../storageApi.js';
 
 const HIGH_MAX_INFLIGHT = Number(process.env.ANALYTICS_MAX_INFLIGHT) || 3;
 const HIGH_MAX_QUEUE    = Number(process.env.ANALYTICS_MAX_QUEUE)    || 30;
 const LOW_MAX_INFLIGHT  = Number(process.env.ANALYTICS_LOW_MAX_INFLIGHT)  || 2;
 const LOW_MAX_QUEUE     = Number(process.env.ANALYTICS_LOW_MAX_QUEUE)     || 20;
 const QUEUE_WAIT_MS     = Number(process.env.ANALYTICS_QUEUE_WAIT_MS)     || 5_000;
+const STATEMENT_TIMEOUT_MS = Number(process.env.DB_ANALYTICS_STATEMENT_TIMEOUT_MS) || 20_000;
 
 function makeLane(maxInflight, maxQueue) {
   return { maxInflight, maxQueue, inflight: 0, waiters: [] };
@@ -65,6 +66,12 @@ function normalizePgError(err) {
   // Erros transitórios de pool/conexão — tratados como overload
   const isTransient =
     code === 'ETIMEDOUT' ||
+    code === 'ECONNREFUSED' ||
+    code === 'ECONNRESET' ||
+    code === 'EHOSTUNREACH' ||
+    code === 'ENOTFOUND' ||
+    code === 'STORAGE_API_UNAVAILABLE' ||
+    code === '57014' ||   // query_canceled / statement timeout
     code === '57P01' ||   // admin_shutdown
     code === '57P02' ||   // crash_shutdown
     code === '57P03' ||   // cannot_connect_now
@@ -94,14 +101,19 @@ function normalizePgError(err) {
  * @param {{ statementTimeoutMs?: number }} [opts]
  */
 export async function analyticsQuery(text, params, priority = 'high', opts = {}) {
+  const statementTimeoutMs = opts.statementTimeoutMs ?? STATEMENT_TIMEOUT_MS;
+  return withAnalyticsPermit(
+    () => rawQuery(text, params, { statementTimeoutMs }),
+    priority,
+  );
+}
+
+/** Keeps one analytics slot for the full lifetime of a multi-query operation. */
+export async function withAnalyticsPermit(fn, priority = 'high') {
   const lane = priority === 'low' ? LOW : HIGH;
   await acquire(lane);
   try {
-    // `statementTimeoutMs`: se `db.js` souber honrar, ótimo.
-    // Caso contrário, o statement_timeout do pool (env `qry=180000ms`) ainda
-    // protege — só que demorado. Ideal: configurar `SET LOCAL statement_timeout`
-    // em `db.js` para queries que passam este opt.
-    return await rawQuery(text, params);
+    return await fn();
   } catch (err) {
     throw normalizePgError(err);
   } finally {

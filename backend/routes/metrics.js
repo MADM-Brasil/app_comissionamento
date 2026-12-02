@@ -1,6 +1,5 @@
 import express from 'express';
 import { createHash } from 'node:crypto';
-import db from '../services/bd/db.js';
 import {
   resolveNomesPorEquipe,
   loadEmitidos,

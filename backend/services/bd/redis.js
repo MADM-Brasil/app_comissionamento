@@ -13,6 +13,25 @@ import Redis from 'ioredis';
 
 const url = String(process.env.REDIS_URL || '').trim();
 
+const REDIS_OP_TIMEOUT_MS = (() => {
+  const raw = Number(process.env.REDIS_OP_TIMEOUT_MS);
+  if (!Number.isFinite(raw) || raw <= 0) return 300;
+  return Math.min(Math.max(raw, 50), 1_000);
+})();
+
+const configuredCommandTimeout = Number(process.env.REDIS_COMMAND_TIMEOUT_MS);
+const REDIS_COMMAND_TIMEOUT_MS = Math.min(
+  Math.max(
+    Number.isFinite(configuredCommandTimeout) && configuredCommandTimeout > 0
+      ? configuredCommandTimeout
+      : 200,
+    10,
+  ),
+  REDIS_OP_TIMEOUT_MS - 10,
+);
+
+export { REDIS_OP_TIMEOUT_MS, REDIS_COMMAND_TIMEOUT_MS };
+
 // Helper para log com prefixo
 const log = (msg) => console.log(`[redis] ${msg}`);
 const warn = (msg) => console.warn(`[redis] ${msg}`);
@@ -21,6 +40,7 @@ const warn = (msg) => console.warn(`[redis] ${msg}`);
 const commonOptions = {
   maxRetriesPerRequest: 3,
   enableReadyCheck: true,
+  commandTimeout: REDIS_COMMAND_TIMEOUT_MS,
   retryStrategy(times) {
     // Backoff até 3s. Depois disso, fica tentando a cada 3s.
     return Math.min(times * 200, 3000);

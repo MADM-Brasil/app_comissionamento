@@ -567,7 +567,12 @@ export default function ResultDiscador() {
       />
 
       {loading && (
-        <div className="mb-4 flex items-center gap-2 text-xs text-[#64748b]">
+        <div
+          className="fixed inset-0 z-[100] flex items-center justify-center gap-2 bg-white text-xs text-[#64748b]"
+          role="status"
+          aria-live="polite"
+          aria-busy="true"
+        >
           <Loader2 className="w-4 h-4 animate-spin" /> Carregando resultado do discador…
         </div>
       )}

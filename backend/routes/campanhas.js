@@ -1,6 +1,7 @@
 // backend/routes/campanhas.js
 import express from 'express';
 import db from '../services/bd/db.js';
+import { storageQuery } from '../services/storageApi.js';
 import { broadcastNotification } from './notificacoes.js';
 
 const router = express.Router();
@@ -14,7 +15,7 @@ function requireAuth(req, res, next) {
 
 async function getUserRole(email) {
   try {
-    const result = await db.query(
+    const result = await storageQuery(
       `SELECT cargo FROM core.view_app_colaboradores WHERE email = $1 LIMIT 1`,
       [email]
     );
@@ -27,7 +28,7 @@ async function getUserRole(email) {
 
 async function getSuperAdminEmails() {
   try {
-    const result = await db.query(
+    const result = await storageQuery(
       `SELECT email 
        FROM core.view_app_colaboradores 
        WHERE LOWER(TRIM(cargo)) IN ('super admin', 'superadmin', 'ceo', 'diretoria', 'desenvolvedor', 'admin')
@@ -245,7 +246,7 @@ function extractJanelas5Dias(rows) {
 
 // Faixas definidas em app_comissionamento.tabela_comissoes
 async function buscarFaixasTabela(tipos) {
-  const { rows } = await db.query(
+  const { rows } = await storageQuery(
     `SELECT tipo, faixa_min, faixa_max, valor_comissao
        FROM app_comissionamento.tabela_comissoes
       WHERE UPPER(TRIM(tipo)) = ANY($1::text[])`,

@@ -452,6 +452,7 @@ export default function Home() {
   }[]>([]);
   const [dailyChartData, setDailyChartData] = useState<{ date: string; leads: number; assinados: number }[]>([]);
 
+  const reloadRequestRef = useRef(0);
   const lastDatesRef = useRef({ start: currentStartDate, end: currentEndDate });
 
   // ============================================================
@@ -614,8 +615,9 @@ export default function Home() {
   // ============================================================
   const reloadData = useCallback(async (showRefreshing = false) => {
     if (!currentStartDate || !currentEndDate) return;
+    const requestId = ++reloadRequestRef.current;
     if (showRefreshing) setRefreshing(true);
-    else setLoading(true);
+    setLoading(true);
 
     try {
       const { equipeApi, colaboradorApi, colaboradorIdApi, unidadeId } = getChartFilterParams();
@@ -624,6 +626,7 @@ export default function Home() {
       await loadCollaboratorsAndMetrics(equipeApi, colaboradorApi, colaboradorIdApi, produtoApi, unidadeId);
       await loadRawMetrics({ equipeNome: equipeApi, colaboradorNome: colaboradorApi, colaboradorId: colaboradorIdApi, produto: produtoApi, unidadeId });
       await loadWeeklyPerformanceData();
+      if (requestId !== reloadRequestRef.current) return;
 
       const [leadsRaw, ligacoesProdutivas] = await Promise.all([
         fetchLeadsRecebidosDaily({
@@ -642,6 +645,7 @@ export default function Home() {
           produto: produtoApi,
         }).catch(() => 0),
       ]);
+      if (requestId !== reloadRequestRef.current) return;
       const leadsData = filterByUnitIfNeeded(leadsRaw || []);
       const totalLeadsRecebidos = leadsData.reduce(
         (acc: number, item: any) => acc + extractLeadsTotal(item),
@@ -671,6 +675,7 @@ export default function Home() {
                 end: currentEndDate,
                 colaborador: userColab.name,
               });
+              if (requestId !== reloadRequestRef.current) return;
               setDailyMetrics(daily);
             } catch (err) {
               console.error('Erro ao carregar dados diários:', err);
@@ -686,10 +691,13 @@ export default function Home() {
 
       lastDatesRef.current = { start: currentStartDate, end: currentEndDate };
     } catch (err) {
+      if (requestId !== reloadRequestRef.current) return;
       console.error("Erro ao recarregar dados:", err);
     } finally {
-      setRefreshing(false);
-      setLoading(false);
+      if (requestId === reloadRequestRef.current) {
+        setRefreshing(false);
+        setLoading(false);
+      }
     }
   }, [currentStartDate, currentEndDate, filters, getChartFilterParams, loadCollaboratorsAndMetrics, loadRawMetrics, loadWeeklyPerformanceData, loadRankingData, currentUser, filterByUnitIfNeeded]);
 
@@ -697,6 +705,7 @@ export default function Home() {
   // HANDLER DO FILTRO — sem restrições por unidade
   // ============================================================
   const handleFilterChange = useCallback((rawFilters: typeof filters) => {
+    setLoading(true);
     setFilters(prev => {
       if (
         prev.equipe === rawFilters.equipe &&
@@ -1133,7 +1142,12 @@ export default function Home() {
       />
 
       {loading && (
-        <div className="flex justify-center items-center py-4">
+        <div
+          className="fixed inset-0 z-[100] flex items-center justify-center bg-white"
+          role="status"
+          aria-live="polite"
+          aria-busy="true"
+        >
           <Loader2 className="w-5 h-5 animate-spin text-[#2F6FED]" />
           <span className="ml-2 text-sm text-[#64748b]">Carregando dados...</span>
         </div>

@@ -373,6 +373,7 @@ export const FULL_ACCESS_EMAILS: readonly string[] = [
   'felipe.uzuelli@madmbrasil.com.br',
   'bianca.ferreira@madmbrasil.com.br',
   'irene.silva@madmbrasil.com.br',
+  'bruno.cruz@madmbrasil.com.br',
 ];
 const FULL_ACCESS_EMAILS_SET = new Set(FULL_ACCESS_EMAILS.map(normalize));
 

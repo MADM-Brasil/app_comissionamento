@@ -1,5 +1,5 @@
 // src/pages/Inte_commerce.tsx
-import { useState, useMemo, useCallback, useEffect } from "react";
+import { useState, useMemo, useCallback, useEffect, useRef } from "react";
 import DashboardLayout from "@/components/DashboardLayout";
 import FilterBar from "@/components/FilterBar";
 import { useAppStore, Collaborator } from "@/lib/dataStore";
@@ -703,9 +703,11 @@ export default function Inte_commerce() {
   const [dailySeriesError, setDailySeriesError] = useState<string | null>(null);
   const [collabTable, setCollabTable] = useState<InteComerceCollaborator[]>([]);
   const [teamTable, setTeamTable] = useState<InteComerceTeam[]>([]);
+  const reloadRequestRef = useRef(0);
 
   const reloadData = useCallback(async (opts?: { refresh?: boolean }) => {
     if (!reportPeriod.start || !reportPeriod.end) return;
+    const requestId = ++reloadRequestRef.current;
     if (reportPeriod.unavailable) {
       setLoading(false);
       setModeChangeInProgress(false);
@@ -772,6 +774,7 @@ export default function Inte_commerce() {
       } catch (reason) {
         allResult = { status: "rejected", reason };
       }
+      if (requestId !== reloadRequestRef.current) return;
 
       if (allResult.status === "fulfilled") {
         setDataAsOf(allResult.value.dataAsOf || null);
@@ -799,6 +802,7 @@ export default function Inte_commerce() {
           fetchGanhos(dailySeriesParams),
         ]),
       ]);
+      if (requestId !== reloadRequestRef.current) return;
 
       if (tableResult.status === "fulfilled") {
         setTableError(null);
@@ -820,6 +824,7 @@ export default function Inte_commerce() {
         ]),
         comparisonParams ? fetchInteComerceAll(comparisonParams) : Promise.resolve(null),
       ]);
+      if (requestId !== reloadRequestRef.current) return;
 
       if (wave2DailyResult.status === "fulfilled" && wave3DailyResult.status === "fulfilled") {
         const [leadsR, assinadosR, ganhosR] = wave2DailyResult.value;
@@ -859,8 +864,10 @@ export default function Inte_commerce() {
         setComparisonError(null);
       }
     } finally {
-      setLoading(false);
-      setModeChangeInProgress(false);
+      if (requestId === reloadRequestRef.current) {
+        setLoading(false);
+        setModeChangeInProgress(false);
+      }
     }
   }, [
     reportPeriod, equipe, colaborador, colaboradorId, produto, filters.unidadeId,
@@ -895,6 +902,7 @@ export default function Inte_commerce() {
   }, [viewMode]);
 
   const handleFilterChange = useCallback((rawFilters: Partial<FiltersState>) => {
+    setLoading(true);
     setFiltersReady(true);
     setFilters((prev) => {
       const next: FiltersState = {
@@ -2087,7 +2095,7 @@ export default function Inte_commerce() {
 
         {(loading || modeChangeInProgress) && (
           <div
-            className="absolute inset-0 z-30 flex items-start justify-center bg-white/80 backdrop-blur-sm pt-4"
+            className="absolute inset-0 z-30 flex items-start justify-center bg-white pt-4"
             role="status"
             aria-live="polite"
             aria-busy="true"

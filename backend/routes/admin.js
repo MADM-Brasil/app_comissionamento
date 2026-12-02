@@ -1,6 +1,7 @@
 // backend/routes/admin.js
 import express from 'express';
 import db from '../services/bd/db.js';
+import { storageQuery } from '../services/storageApi.js';
 import { body, validationResult } from 'express-validator';
 
 const router = express.Router();
@@ -256,7 +257,7 @@ router.post('/update-team-metrics', async (req, res) => {
 // ============================================================
 router.get('/global-metrics', async (req, res) => {
   try {
-    const result = await db.query(
+    const result = await storageQuery(
       `SELECT 
          COALESCE(peso_meta_assinados_diario, 3) AS peso_diario_assinados,
          COALESCE(peso_meta_ganho_diario, 3) AS peso_diario_ganhos,
@@ -299,7 +300,7 @@ router.get('/equipe-metrics', async (req, res) => {
   if (!nome) return res.status(400).json({ success: false, error: 'Nome da equipe obrigatório' });
 
   try {
-    const result = await db.query(
+    const result = await storageQuery(
       `SELECT 
          COALESCE(a.peso_meta_assinados_diario, 3) AS peso_diario_assinados,
          COALESCE(a.peso_meta_ganho_diario, 3) AS peso_diario_ganhos,
@@ -343,7 +344,7 @@ router.get('/equipe-metrics', async (req, res) => {
 router.get('/months', async (req, res) => {
   console.log('📅 Rota /api/admin/months foi chamada. Sessão:', req.session.isAuthenticated);
   try {
-    const result = await db.query(
+    const result = await storageQuery(
       `SELECT DISTINCT data_metrica 
        FROM app_comissionamento.view_app_metricas_assessores 
        ORDER BY data_metrica DESC`
