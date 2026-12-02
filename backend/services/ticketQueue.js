@@ -189,6 +189,14 @@ async function executarCrm({ movement, produto, ownerId, bypassRegraTemporal }) 
       requiresCoordinator: true,
     };
   }
+  if (resultado?.ruleApplied === 'stage_not_eligible') {
+    return {
+      ok: false,
+      status: 'bloqueado',
+      erro: resultado.message || 'Movimentação bloqueada: etapa não permitida.',
+      hubspot: resultado,
+    };
+  }
   if (['contact_has_juridico_deal', 'fallback_block'].includes(resultado?.ruleApplied)) {
     return {
       ok: false,
@@ -656,8 +664,8 @@ async function notificarSolicitante(ticketId, movementId, status, erro, ctx = {}
       idTicketMovimentacao: movementId,
       idTicket: ticketId,
       mensagem: erro || resultado?.erro || null,
-      pipeline: meta.pipelineNome || meta.pipeline || null,
-      stage: meta.stageNome || meta.stage || null,
+      pipeline: resultado?.hubspot?.pipelineNome || meta.pipelineNome || meta.pipeline || null,
+      stage: resultado?.hubspot?.stageNome || meta.stageNome || meta.stage || null,
       produto: meta.produto || null,
       link: resultado?.hubspot?.link || movement?.link || null,
       dealId: movement.crm_lead_id || null,

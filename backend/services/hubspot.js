@@ -855,18 +855,23 @@ export async function garantirLeadNoCloser(
       }
     } else {
       const check = temporalCheck(deal, { bypassTimeLimit: bypassTemporalRestriction });
-      if (!check.allowed) return resultado(deal, {
-        blocked: true,
-        // [CORRIGIDO] Só vai para o coordenador quando é bloqueio de PRAZO
-        // (etapa elegível). Etapa não elegível não se resolve com autorização
-        // do coordenador — antes o caso voltava para "coordenador" em loop.
-        requiresCoordinator: check.requiredHours !== null,
-        ruleApplied: 'owned_by_another_recent_activity',
-        message: `${RULE_MESSAGES.owned_by_another_recent_activity} ${check.reason}.`,
-        requiredHours: check.requiredHours,
-        hoursSinceNote: check.hoursSinceNote,
-        notesLastUpdated: check.lastUpdated,
-      });
+      if (!check.allowed) {
+        const stageNotEligible = check.requiredHours === null;
+        const stageName = stageNotEligible
+          ? (await resolveDealNames(deal.pipeline, deal.stage)).stageNome || String(deal.stage || 'desconhecida')
+          : null;
+        return resultado(deal, {
+          blocked: true,
+          requiresCoordinator: !stageNotEligible,
+          ruleApplied: stageNotEligible ? 'stage_not_eligible' : 'owned_by_another_recent_activity',
+          message: stageNotEligible
+            ? `Movimentação bloqueada: o card está na etapa "${stageName}", que não é permitida para movimentação por tempo.`
+            : `${RULE_MESSAGES.owned_by_another_recent_activity} ${check.reason}.`,
+          requiredHours: check.requiredHours,
+          hoursSinceNote: check.hoursSinceNote,
+          notesLastUpdated: check.lastUpdated,
+        });
+      }
       rule = bypassTemporalRestriction
         ? 'reassigned_by_coordinator_validation'
         : 'reassigned_by_last_modified_date';

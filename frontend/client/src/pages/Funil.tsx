@@ -569,7 +569,7 @@ export default function Funil() {
 
       {loading && (
         <div
-          className="fixed inset-0 z-[100] flex items-center justify-center bg-white"
+          className="flex min-h-[240px] items-center justify-center"
           role="status"
           aria-live="polite"
           aria-busy="true"
