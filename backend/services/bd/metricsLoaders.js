@@ -1,6 +1,5 @@
 // backend/services/bd/metricsLoaders.js
 
-import db from './db.js';
 import { analyticsQuery } from './analyticsSemaphore.js';
 import { cacheFirst, cacheRefresh } from './cacheFirst.js';
 
@@ -1976,7 +1975,7 @@ async function loadDiscadorResultadoUncached({ start, end, priority = 'high' }) 
     discagens_agregadas AS (
       SELECT
         ${sqlNameKey('agent_name')}    AS agent_key,
-        UPPER(TRIM(campaign_name))     AS campaign_key,
+        UPPER(TRIM(campaign_name))     AS campaign_key, 
         MAX(agent_name)                AS agent_name,
         MAX(campaign_name)             AS campaign_name,
         COUNT(*) AS total_discagens,

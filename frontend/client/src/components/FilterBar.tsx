@@ -863,11 +863,11 @@ export default function FilterBar({
         !signatureChanged,
       );
 
-      // 3) Força bypass de cache no pai (se ele fornecer `onRefresh`).
+      // 3) Sem mudança de filtro, força bypass de cache no pai (se houver `onRefresh`).
       //    setTimeout(0) garante que o React já comitou o novo `filters`
       //    no pai antes de chamar `onRefresh()` — senão `onRefresh` usaria
       //    a closure antiga (com filtros velhos).
-      if (onRefresh) {
+      if (onRefresh && !signatureChanged) {
         await new Promise((resolve) => setTimeout(resolve, 0));
         await onRefresh();
       }

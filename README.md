@@ -146,6 +146,9 @@ Exemplo: para o mês de agosto (31 dias), o período anterior será julho de 202
 PORT=3007
 NODE_ENV=production
 DATABASE_URL=postgres://usuario:senha@host:5432/db?schema=madm
+MADM_ARMAZENAMENTO_API_URL=http://madm-armazenamento:3008
+MADM_ARMAZENAMENTO_API_TOKEN=use-o-mesmo-token-forte-nos-dois-servicos
+MADM_ARMAZENAMENTO_DOCKER_NETWORK=madm-shared
 SESSION_SECRET=substitua-por-uma-string-aleatoria-forte
 ALLOWED_ORIGINS=https://app.seudominio.com,https://seudominio.com
 FRONTEND_URL=https://app.seudominio.com
@@ -165,6 +168,24 @@ WEBHOOK_CASOS_DISCADORA=sua-url-webhook
 
 # ========== OPCIONAL ==========
 CORS_ENABLED=true
+
+Para habilitar as consultas de métricas, configure também no processo do
+`MADM_armazenamento` `MADM_ARMAZENAMENTO_API_TOKEN` com o mesmo segredo de
+`MADMcomissionamento`, `MADM_ARMAZENAMENTO_API_PORT=3008` e
+`MADM_ARMAZENAMENTO_API_HOST=0.0.0.0`. No Dockploy, conecte os dois serviços à
+mesma rede Docker externa, configurada em `MADM_ARMAZENAMENTO_DOCKER_NETWORK`
+(por padrão, `madm-shared`). Crie essa rede na VPS antes do deploy, se ainda não
+existir (`docker network create madm-shared`). O endereço em
+`MADM_ARMAZENAMENTO_API_URL` deve usar o alias DNS do serviço secundário nessa
+rede e a porta interna `3008`; o padrão é
+`http://madm-armazenamento:3008`. Não publique essa porta na internet. Gere um
+token aleatório forte (mínimo de 32 caracteres). O
+`DATABASE_URL` do `MADMcomissionamento` continua necessário para autenticação,
+suporte e operações de gravação.
+
+Em desenvolvimento local, execute `npm run start:api` dentro de
+`MADM_armazenamento` para iniciar somente a API; `npm start` também inicia as
+atualizações agendadas dos dados.
 
 1. Aviso (status: 'aviso')
 Quando ocorre:

@@ -31,6 +31,7 @@ import {
   isAssessorRestrito,
   resolveAccessUser,
   getEffectiveAccessLevel,
+  getFunctionalAccessLevel,
   LEVELS,
   RESTRICTED_ASSESSOR_ALLOWED_PATHS,
 } from "@/lib/accessControl";
@@ -94,6 +95,10 @@ export default function DashboardLayout({
 
   const userLevel = useMemo(
     () => getEffectiveAccessLevel(accessUser),
+    [accessUser],
+  );
+  const functionalLevel = useMemo(
+    () => getFunctionalAccessLevel(accessUser),
     [accessUser],
   );
 
@@ -221,7 +226,7 @@ export default function DashboardLayout({
       items.push({ path: "/ranking", label: "Ranking", icon: Trophy });
 
     const dashboardChildren: NavChild[] = [];
-    if (userLevel >= LEVELS.COORDENADOR) {
+    if (functionalLevel >= LEVELS.COORDENADOR) {
       dashboardChildren.push({ path: "/inte_comerce", label: "Comercial", icon: BarChart3,});
     }
     if (permissions.canViewTeam && permissions.canAccessReports) {
@@ -266,7 +271,7 @@ export default function DashboardLayout({
     }
 
     return items;
-  }, [permissions, canSeeSuporte, isAssessorRestritoUser, isJuridicoUser, isAssessorPlusUser, userLevel]);
+  }, [permissions, canSeeSuporte, isAssessorRestritoUser, isJuridicoUser, isAssessorPlusUser, functionalLevel]);
 
   const mobileNavItems = useMemo(() => {
     const flat: { path: string; label: string; icon: React.ComponentType<any> }[] = [];
@@ -277,19 +282,18 @@ export default function DashboardLayout({
     if (permissions.canAccessComissoes)
       flat.push({ path: "/comissoes", label: "Comissões", icon: DollarSign });
 
-    if (permissions.canAccessReports) {
-      flat.push({ path: "/funil", label: "Funil", icon: GitBranch });
-      flat.push({ path: "/tabulacoes", label: "Não Tabuladas", icon: Phone });
-      flat.push({ path: "/Result_Discador", label: "Discadora", icon: Phone });
-
-    }
-
-    if (userLevel >= LEVELS.COORDENADOR) {
+    if (functionalLevel >= LEVELS.COORDENADOR) {
       flat.push({
         path: "/inte_comerce",
         label: "Inteligência Comercial",
         icon: BarChart3,
       });
+    }
+
+    if (permissions.canAccessReports) {
+      flat.push({ path: "/funil", label: "Funil", icon: GitBranch });
+      flat.push({ path: "/tabulacoes", label: "Não Tabuladas", icon: Phone });
+      flat.push({ path: "/Result_Discador", label: "Discadora", icon: Phone });
     }
 
     if (permissions.canAccessRanking)
@@ -310,7 +314,7 @@ export default function DashboardLayout({
     }
 
     return flat.slice(0, 5);
-  }, [permissions, canSeeSuporte, isAssessorRestritoUser, isJuridicoUser, isAssessorPlusUser, userLevel]);
+  }, [permissions, canSeeSuporte, isAssessorRestritoUser, isJuridicoUser, isAssessorPlusUser, functionalLevel]);
 
   // Efeitos
   useEffect(() => setManualCloseChild(false), [location]);

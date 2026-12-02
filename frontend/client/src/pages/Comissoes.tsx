@@ -10,7 +10,11 @@ import {
   type TabelaComissaoItem,
 } from "@/lib/dataStore";
 import { useAccessControl } from "@/hooks/useAccessControl";
-import { ASSESSOR_PLUS_EMAILS, isAssessorPlusUser } from "@/lib/accessControl";
+import {
+  ASSESSOR_PLUS_EMAILS,
+  getFunctionalAccessLevel,
+  isAssessorPlusUser,
+} from "@/lib/accessControl";
 import {
   DollarSign, Award, FileCheck, Target, Loader2, RefreshCw,
   FileText, Archive, XCircle, CalendarDays, TrendingUp,
@@ -1275,6 +1279,10 @@ export default function Comissoes() {
   const { currentUser, hasPermission, getAccessLevel, LEVELS } = useAccessControl();
 
   const userLevel = getAccessLevel();
+  const reloadUser = useMemo(
+    () => currentUser ? { id: currentUser.id, email: currentUser.email } : null,
+    [currentUser?.id, currentUser?.email],
+  );
 
   const isCoordenadorUser = userLevel === LEVELS.COORDENADOR;
   const userUnidadeId =
@@ -1288,9 +1296,7 @@ export default function Comissoes() {
     isCoordenadorUser;
 
   const canViewCommissionOverview =
-    userLevel === LEVELS.ADMINISTRATIVO ||
-    userLevel === LEVELS.SUPER_ADMIN ||
-    isCoordenadorUser;
+    getFunctionalAccessLevel(currentUser) >= LEVELS.COORDENADOR;
 
   const [filters, setFilters] = useState<{
     equipe: string;
@@ -1325,7 +1331,8 @@ export default function Comissoes() {
   const [loadingDaily, setLoadingDaily] = useState(false);
   const [showExtrato, setShowExtrato] = useState(false);
   const [filterBarKey, setFilterBarKey] = useState(0);
-  const isLoadingRef = useRef(false);
+  const reloadRequestRef = useRef(0);
+  const inFlightReloadKeyRef = useRef<string | null>(null);
 
   const [tempRecsForColab, setTempRecsForColab] = useState<TemporaryRecommendation[]>([]);
   const [allTabulations, setAllTabulations] = useState<CallTabulation[]>([]);
@@ -1341,12 +1348,23 @@ export default function Comissoes() {
   // ============================================================
   const reloadData = useCallback(
     async (showRefreshing = false) => {
-      if (!currentStartDate || !currentEndDate || !currentUser) return;
-      if (isLoadingRef.current && !showRefreshing) return;
-
-      isLoadingRef.current = true;
+      if (!currentStartDate || !currentEndDate || !reloadUser) return;
+      const requestKey = JSON.stringify([
+        currentStartDate,
+        currentEndDate,
+        filters.equipe,
+        filters.colaborador,
+        filters.colaboradorId,
+        filters.produto,
+        filters.unidadeId,
+        reloadUser.id,
+        reloadUser.email,
+      ]);
+      if (!showRefreshing && inFlightReloadKeyRef.current === requestKey) return;
+      const requestId = ++reloadRequestRef.current;
+      inFlightReloadKeyRef.current = requestKey;
       if (showRefreshing) setRefreshing(true);
-      else setLoading(true);
+      setLoading(true);
       setError(null);
 
       try {
@@ -1360,12 +1378,12 @@ export default function Comissoes() {
           colaboradorApi = filters.colaborador !== "todos" ? filters.colaborador : undefined;
           colaboradorIdApi = filters.colaboradorId;
         } else {
-          const userColab = storeColabs.find((c) => isSameColaborator(c, currentUser));
+          const userColab = storeColabs.find((c) => isSameColaborator(c, reloadUser));
           if (userColab) {
             colaboradorApi = userColab.name;
-            colaboradorIdApi = currentUser.id;
+            colaboradorIdApi = reloadUser.id;
           } else {
-            colaboradorIdApi = currentUser.id;
+            colaboradorIdApi = reloadUser.id;
           }
         }
 
@@ -1377,9 +1395,9 @@ export default function Comissoes() {
                 (colaboradorApi != null && c.name === colaboradorApi),
             ) ||
             (filters.colaborador === "todos"
-              ? collaboratorsForSelection.find((c) => isSameColaborator(c, currentUser))
+              ? collaboratorsForSelection.find((c) => isSameColaborator(c, reloadUser))
               : undefined)
-          : collaboratorsForSelection.find((c) => isSameColaborator(c, currentUser));
+          : collaboratorsForSelection.find((c) => isSameColaborator(c, reloadUser));
         const isSupervisorSelection = normalizeText(requestedColaborador?.cargo || "").startsWith(
           "supervisor",
         );
@@ -1416,6 +1434,8 @@ export default function Comissoes() {
           }),
           loadWeeklyPerformanceData(),
         ]);
+        if (requestId !== reloadRequestRef.current) return;
+
         const unitCalls = filters.unidadeId == null
           ? calls
           : calls.filter((call) =>
@@ -1440,7 +1460,7 @@ export default function Comissoes() {
         } else {
           targetColab = requestedColaborador
             ? colaboradoresAtualizados.find((c) => String(c.id) === String(requestedColaborador.id))
-            : colaboradoresAtualizados.find((c) => isSameColaborator(c, currentUser));
+            : colaboradoresAtualizados.find((c) => isSameColaborator(c, reloadUser));
         }
 
         setDailyMetrics([]);
@@ -1472,6 +1492,7 @@ export default function Comissoes() {
                     return { member: membro, metrics };
                   }),
                 );
+                if (requestId !== reloadRequestRef.current) return;
                 setTeamDailyMetricsByCollaborator(
                   Object.fromEntries(
                     memberDailyResults.map(({ member, metrics }) => [
@@ -1523,6 +1544,7 @@ export default function Comissoes() {
                 end: currentEndDate,
                 colaborador: targetColab.name,
               });
+              if (requestId !== reloadRequestRef.current) return;
               setDailyMetrics(daily);
 
               const now = new Date();
@@ -1548,6 +1570,7 @@ export default function Comissoes() {
                 end: formatDateKey(sunday),
                 colaborador: targetColab.name,
               });
+              if (requestId !== reloadRequestRef.current) return;
               setWeeklyMetrics(weekly);
             } catch (err) {
               console.error("Erro ao carregar dados diários:", err);
@@ -1557,19 +1580,22 @@ export default function Comissoes() {
           }
         }
       } catch (err: any) {
+        if (requestId !== reloadRequestRef.current) return;
         console.error("❌ Comissoes: erro ao recarregar dados:", err);
         setError(err.message || "Falha ao recarregar dados.");
       } finally {
-        isLoadingRef.current = false;
-        if (showRefreshing) setRefreshing(false);
-        setLoading(false);
+        if (requestId === reloadRequestRef.current) {
+          inFlightReloadKeyRef.current = null;
+          if (showRefreshing) setRefreshing(false);
+          setLoading(false);
+        }
       }
     },
     [
       currentStartDate,
       currentEndDate,
       filters,
-      currentUser,
+      reloadUser,
       canUseFilterBar,
       loadCollaboratorsAndMetrics,
       loadRawMetrics,
@@ -1583,18 +1609,20 @@ export default function Comissoes() {
   }, [reloadData]);
 
   const handleFilterChange = useCallback((rawFilters: any) => {
-  setFilters((prev) => {
-    if (
-      prev.equipe === rawFilters.equipe &&
-      prev.colaborador === rawFilters.colaborador &&
-      String(prev.colaboradorId ?? "") === String(rawFilters.colaboradorId ?? "") &&
-      prev.produto === rawFilters.produto
-    ) {
-      return prev;
-    }
-    return rawFilters;
-  });
-}, []);
+    setLoading(true);
+    setFilters((prev) => {
+      if (
+        prev.equipe === rawFilters.equipe &&
+        prev.colaborador === rawFilters.colaborador &&
+        String(prev.colaboradorId ?? "") === String(rawFilters.colaboradorId ?? "") &&
+        prev.produto === rawFilters.produto &&
+        prev.unidadeId === rawFilters.unidadeId
+      ) {
+        return prev;
+      }
+      return rawFilters;
+    });
+  }, []);
 
   const handleSelectFromOverview = useCallback((item: CommissionOverviewItem) => {
     if (item.role === "coordenador") {
@@ -1632,9 +1660,9 @@ export default function Comissoes() {
   }, []);
 
   useEffect(() => {
-    if (!currentStartDate || !currentEndDate || !currentUser) return;
+    if (!currentStartDate || !currentEndDate || !reloadUser) return;
     reloadData(false);
-  }, [currentStartDate, currentEndDate, filters, currentUser]);
+  }, [currentStartDate, currentEndDate, filters, reloadUser]);
 
   const filteredColabs = useMemo(() => {
   let filtered = storeColabs.filter((c) => {
@@ -3136,7 +3164,12 @@ export default function Comissoes() {
       )}
 
       {loading && (
-        <div className="flex justify-center items-center py-4">
+        <div
+          className="fixed inset-0 z-[100] flex items-center justify-center bg-white"
+          role="status"
+          aria-live="polite"
+          aria-busy="true"
+        >
           <Loader2 className="w-5 h-5 animate-spin text-[#2F6FED]" />
           <span className="ml-2 text-sm text-[#64748b]">Carregando seus dados...</span>
         </div>

@@ -7,6 +7,8 @@ import { pool } from '../services/bd/db.js';
 import { accessControl } from '../services/access-control.js';
 
 const router = express.Router();
+const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+const REMEMBER_ME_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 console.log('✅ [AUTH] Módulo de autenticação carregado');
 
 // ============================================================
@@ -139,15 +141,13 @@ router.post('/login', async (req, res) => {
       return res.status(401).json({ success: false, error: 'Credenciais inválidas' });
     }
 
-    if (rememberMe) {
-      req.session.cookie.maxAge = 30 * 24 * 60 * 60 * 1000;
-      req.session.cookie.expires = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
-      console.log('🔑 Sessão estendida para 30 dias (rememberMe ativo)');
-    } else {
-      req.session.cookie.maxAge = 24 * 60 * 60 * 1000;
-      req.session.cookie.expires = new Date(Date.now() + 24 * 60 * 60 * 1000);
-      console.log('🔑 Sessão padrão de 1 dia (rememberMe desativado)');
-    }
+    const sessionTtlMs = rememberMe === true ? REMEMBER_ME_TTL_MS : SESSION_TTL_MS;
+    req.session.cookie.maxAge = sessionTtlMs;
+    req.session.cookie.expires = new Date(Date.now() + sessionTtlMs);
+    console.log(
+      `🔑 Sessão configurada para ${sessionTtlMs / (24 * 60 * 60 * 1000)} dia(s) ` +
+      `(rememberMe ${rememberMe === true ? 'ativo' : 'desativado'})`
+    );
 
     // tempUser precisa carregar `email`/`cargo`/`status` porque
     // `buildPublicUser` (chamado em /verify-2fa) os usa para

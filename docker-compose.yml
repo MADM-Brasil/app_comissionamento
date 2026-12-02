@@ -5,6 +5,8 @@ services:
       # Conexão com o banco de dados externo
       DATABASE_URL: ${DATABASE_URL}
       DB_SSL: ${DB_SSL:-false}
+      MADM_ARMAZENAMENTO_API_URL: ${MADM_ARMAZENAMENTO_API_URL:-http://madm-armazenamento:3008}
+      MADM_ARMAZENAMENTO_API_TOKEN: ${MADM_ARMAZENAMENTO_API_TOKEN:?Defina o token compartilhado do MADM_armazenamento}
 
       # Sessão e segurança
       SESSION_SECRET: ${SESSION_SECRET}
@@ -42,6 +44,7 @@ services:
       - uploads:/app/uploads
     networks:
       - internal
+      - madm_armazenamento
 
   frontend:
     build:
@@ -62,6 +65,9 @@ services:
 networks:
   internal:
     driver: bridge
+  madm_armazenamento:
+    name: ${MADM_ARMAZENAMENTO_DOCKER_NETWORK:-madm-shared}
+    external: true
 
 volumes:
   uploads:

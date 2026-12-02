@@ -1,6 +1,7 @@
 // backend/routes/user.js
 import express from 'express';
 import db from '../services/bd/db.js';
+import { storageQuery } from '../services/storageApi.js';
 
 const router = express.Router();
 
@@ -15,7 +16,7 @@ async function getColaboradorFromSession(req) {
   const email = req.session.userId;
   if (!email) return null;
 
-  const result = await db.query(
+  const result = await storageQuery(
     `SELECT nome, email, nome_equipe, cargo, status
      FROM core.view_app_colaboradores
      WHERE email = $1
@@ -70,7 +71,7 @@ router.get('/metricas-assessores', async (req, res) => {
 
     query += ' ORDER BY email';
 
-    const result = await db.query(query, params);
+    const result = await storageQuery(query, params);
     res.json({ success: true, data: result.rows });
   } catch (err) {
     console.error('Erro em /metricas-assessores:', err);
@@ -101,7 +102,7 @@ router.get('/data', async (req, res) => {
       SELECT
         (SELECT COUNT(*) FROM core.view_app_assinaturas
          WHERE responsavel_emissao = $1 AND data_emissao BETWEEN $2 AND $3) as emitidos,
-        (SELECT COUNT(*) FROM core.view_app_assinaturas
+        (SELECT COUNT(*) FROM core.view_app_assinaturas 
          WHERE responsavel_assinatura = $1 AND data_assinatura BETWEEN $2 AND $3
            AND status_assinatura = 'ASSINADO') as assinados,
         (SELECT COUNT(*) FROM core.view_app_juridico_auditoria
@@ -113,7 +114,7 @@ router.get('/data', async (req, res) => {
            AND pipeline IN ('Jurídico Auditoria de Ganho', 'PRO', 'Quinquenio/concomitante', 'Fator K')
            AND etapa = 'Venda perdida') as perdidos
     `;
-    const result = await db.query(query, [user.nome, startDate, endDate]);
+    const result = await storageQuery(query, [user.nome, startDate, endDate]);
     const data = result.rows[0] || { emitidos: 0, assinados: 0, ganhos: 0, perdidos: 0 };
     res.json(data);
   } catch (err) {
@@ -128,16 +129,14 @@ router.get('/meta', async (req, res) => {
     let pesoAssinados = 3;
     let pesoGanhos = 3;
     let bonusBase = 150;
-    try {
-      const globalResult = await db.query(
-        `SELECT pesoMetaAssinados, pesoMetaGanhos, valorBonus FROM madm.configuracoes_globais LIMIT 1`
-      );
-      if (globalResult.rows.length) {
-        pesoAssinados = globalResult.rows[0].pesometaassinados;
-        pesoGanhos = globalResult.rows[0].pesometaganhos;
-        bonusBase = globalResult.rows[0].valorbonus;
-      }
-    } catch (err) { /* mantém defaults */ }
+    const globalResult = await storageQuery(
+      `SELECT pesoMetaAssinados, pesoMetaGanhos, valorBonus FROM madm.configuracoes_globais LIMIT 1`
+    );
+    if (globalResult.rows.length) {
+      pesoAssinados = globalResult.rows[0].pesometaassinados;
+      pesoGanhos = globalResult.rows[0].pesometaganhos;
+      bonusBase = globalResult.rows[0].valorbonus;
+    }
 
     const meta = {
       meta_quantidade: pesoAssinados,
@@ -161,7 +160,7 @@ router.get('/team', async (req, res) => {
       return res.status(400).json({ error: 'Usuário não pertence a nenhuma equipe' });
     }
 
-    const result = await db.query(
+    const result = await storageQuery(
       `SELECT 
          email as id,
          nome,
@@ -190,7 +189,7 @@ router.get('/config', async (req, res) => {
       return res.status(401).json({ success: false, error: 'Usuário não autenticado' });
     }
 
-    const result = await db.query(
+    const result = await storageQuery(
       `SELECT 
          comissao_bonus,
          peso_meta_assinados_diario,

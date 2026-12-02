@@ -1,13 +1,13 @@
 // backend/routes/colaboradores.js
 import express from 'express';
-import db from '../services/bd/db.js';
+import { storageQuery } from '../services/storageApi.js';
 
 const router = express.Router();
 
 // Lista de e‑mails dos Supervisores SR (configure aqui)
 const SUPERVISORES_SR_EMAILS = [
   'felipe.uzuelli@madmbrasil.com.br',
-];
+]; 
 
 function requireAuth(req, res, next) {
   if (!req.session.isAuthenticated || !req.session.userId) {
@@ -101,14 +101,14 @@ router.get('/collaborators', requireAuth, async (req, res) => {
         AND (c.cargo IS NULL OR LOWER(c.cargo) != 'desativado')
         AND (m.classificacao_operacional IS NOT NULL AND TRIM(m.classificacao_operacional) != '')
     `;
-    const result = await db.query(query, [dataMetrica]);
+    const result = await storageQuery(query, [dataMetrica]);
     const colabsArray = result.rows;
 
     if (colabsArray.length === 0) {
       return res.json({ success: true, data: [] });
     }
 
-    const metricas = await db.query(`
+    const metricas = await storageQuery(`
       SELECT email, data_metrica,
              COALESCE(peso_meta_assinados_diario, 3)   AS meta_diario_assinados,
              COALESCE(peso_meta_ganho_diario, 3)       AS meta_diario_ganhos,
@@ -198,7 +198,7 @@ router.get('/equipes', requireAuth, async (req, res) => {
   const mesParam = req.query.mes;
   const dataMetrica = parseMesToDataMetrica(mesParam);
   try {
-    const result = await db.query(
+    const result = await storageQuery(
       `SELECT DISTINCT COALESCE(c.nome_equipe, 'Sem Equipe') AS nome
        FROM app_comissionamento.view_app_metricas_assessores m
        LEFT JOIN core.view_app_colaboradores c

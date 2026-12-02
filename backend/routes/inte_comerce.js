@@ -21,7 +21,7 @@
 
 import express from 'express';
 import { createHash } from 'node:crypto';
-import { pool } from '../services/bd/db.js';
+import { storageQuery } from '../services/storageApi.js';
 import { cacheFirst } from '../services/bd/cacheFirst.js';
 import {
   getInteComerceRawAnalytics,
@@ -134,7 +134,7 @@ async function loadCommercialCollaborators(unidadeId) {
       const values = hasUnit ? [unidadeId] : [];
 
       try {
-        const { rows } = await pool.query(`
+        const { rows } = await storageQuery(`
           SELECT colaborador_id::text                  AS id,
                  LOWER(TRIM(COALESCE(nome_equipe,''))) AS team_key,
                  LOWER(TRIM(COALESCE(nome,'')))        AS nome_key,
@@ -144,8 +144,9 @@ async function loadCommercialCollaborators(unidadeId) {
         `, values);
         return rows;
       } catch (e1) {
+        if (e1.code !== '42703') throw e1;
         try {
-          const { rows } = await pool.query(`
+          const { rows } = await storageQuery(`
             SELECT colaborador_id::text                  AS id,
                    LOWER(TRIM(COALESCE(nome_equipe,''))) AS team_key,
                    LOWER(TRIM(COALESCE(nome,'')))        AS nome_key
@@ -154,6 +155,7 @@ async function loadCommercialCollaborators(unidadeId) {
           `, values);
           return rows.map((r) => ({ ...r, email_key: '' }));
         } catch (e2) {
+          if (e2.code !== '42703') throw e2;
           if (hasUnit) {
             console.warn(
               '[inte-comerce] Falha ao filtrar por unidade_id — coluna ausente? ' +
@@ -161,7 +163,7 @@ async function loadCommercialCollaborators(unidadeId) {
             );
           }
           try {
-            const { rows } = await pool.query(`
+            const { rows } = await storageQuery(`
               SELECT colaborador_id::text                  AS id,
                      LOWER(TRIM(COALESCE(nome_equipe,''))) AS team_key,
                      LOWER(TRIM(COALESCE(nome,'')))        AS nome_key,
@@ -171,8 +173,11 @@ async function loadCommercialCollaborators(unidadeId) {
                  AND LOWER(TRIM(cargo)) IN ('assessor','supervisor')
             `);
             return rows;
-          } catch {
-            return [];
+          } catch (e3) {
+            throw new AggregateError(
+              [e1, e2, e3],
+              'Falha ao consultar colaboradores comerciais no MADM_armazenamento.',
+            );
           }
         }
       }

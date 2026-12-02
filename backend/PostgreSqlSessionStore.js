@@ -34,6 +34,7 @@ import crypto from 'crypto';
 
 const DUMMY_USER_UUID = '00000000-0000-0000-0000-000000000000';
 const DAY_MS = 24 * 60 * 60 * 1000;
+const MAX_SESSION_TTL_MS = 7 * DAY_MS;
 const TOUCH_BATCH_SIZE = 500;
 
 function envNum(name, fallback) {
@@ -70,7 +71,10 @@ export class PostgreSqlSessionStore extends session.Store {
     this.l1TtlMs = options.l1TtlMs ?? envNum('SESSION_L1_TTL_MS', 30_000);
     this.l1MaxEntries = options.l1MaxEntries ?? envNum('SESSION_L1_MAX', 5_000);
     this.negativeTtlMs = options.negativeTtlMs ?? envNum('SESSION_NEGATIVE_TTL_MS', 5_000);
-    this.redisTtlMs = options.redisTtlMs ?? envNum('SESSION_REDIS_TTL_MS', 5 * 60_000);
+    this.redisTtlMs = Math.max(
+      options.redisTtlMs ?? envNum('SESSION_REDIS_TTL_MS', MAX_SESSION_TTL_MS),
+      MAX_SESSION_TTL_MS,
+    );
     this.redisTimeoutMs = options.redisTimeoutMs ?? envNum('SESSION_REDIS_TIMEOUT_MS', 300);
     this.touchIntervalMs = options.touchIntervalMs ?? envNum('SESSION_TOUCH_INTERVAL_MS', 5 * 60_000);
     this.touchFlushMs = options.touchFlushMs ?? envNum('SESSION_TOUCH_FLUSH_MS', 15_000);
@@ -482,7 +486,17 @@ export class PostgreSqlSessionStore extends session.Store {
     const exp = resolveExpiry(sessionData).getTime();
 
     const entry = this._l1.get(sid);
-    if (entry?.json) entry.expiraEm = Math.max(entry.expiraEm, exp);
+    if (entry?.json) {
+      let json;
+      try {
+        json = JSON.stringify(sessionData);
+      } catch (err) {
+        return callback?.(err);
+      }
+      entry.json = json;
+      entry.expiraEm = Math.max(entry.expiraEm, exp);
+      this._redisSet(sid, json, exp);
+    }
 
     const persisted = this._persistedExpiry.get(sid);
     const queued = this._pendingTouches.get(sid);

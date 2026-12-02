@@ -1,9 +1,7 @@
 // services/extractBD.js
-import { analyticsQuery } from '../backend/services/bd/analyticsSemaphore.js';
-import { cacheFirst } from '../backend/services/bd/cacheFirst.js';
-// ↑ ajuste os caminhos relativos conforme sua árvore real.
-//   O importante: extractBD tem que usar o MESMO analyticsQuery
-//   (semáforo + analyticsPool), NÃO o `pool.query` do API geral.
+import { analyticsQuery } from './analyticsSemaphore.js';
+import { cacheFirst } from './cacheFirst.js';
+// Use o mesmo semáforo e caminho via MADM_armazenamento das métricas.
 
 const CACHE_TTL = { ttlMs: 300_000, staleMs: 1_800_000 }; // 5min / 30min
 const PRIORITY = 'low'; // não é tela ativa — não compete com dashboard

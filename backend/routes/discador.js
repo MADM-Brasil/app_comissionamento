@@ -11,7 +11,7 @@ function parsePeriod(req, res) {
   const end   = String(req.query.end   || '').trim();
   if (!DATE_RE.test(start) || !DATE_RE.test(end)) {
     res.status(400).json({
-      error: 'start e end são obrigatórios no formato YYYY-MM-DD.',
+      error: 'start e end são obrigatórios no formato YYYY-MM-DD.', 
     });
     return null;
   }

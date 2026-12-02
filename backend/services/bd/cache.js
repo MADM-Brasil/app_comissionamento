@@ -18,25 +18,16 @@
 //
 // IMPORTANTE (fix de timeout):
 //   REDIS_OP_TIMEOUT_MS (aqui) deve ser MAIOR que o commandTimeout configurado
-//   no ioredis (redis.js). Assim o ioredis cancela o comando primeiro
-//   (eliminando órfãos) e este timeout vira apenas rede de segurança.
+//   no ioredis (redis.js). Assim o ioredis rejeita o comando primeiro e este
+//   timeout vira apenas uma rede de segurança.
 //   Ex: redis.js commandTimeout=200, aqui REDIS_OP_TIMEOUT_MS=300.
 // ─────────────────────────────────────────────────────────────────────────────
 import 'dotenv/config';
-import { redis } from './redis.js';
+import { redis, REDIS_OP_TIMEOUT_MS, REDIS_COMMAND_TIMEOUT_MS } from './redis.js';
 
 const DEFAULT_TTL_MS = 60_000;
 const LOCAL_MAX_SIZE = 100;
 const LOCAL_MAX_ENTRY_BYTES = 256 * 1024;
-
-// Cap DURO: nunca aceita > 1s. Evita que um env mal configurado
-// (REDIS_OP_TIMEOUT_MS=2000, como aconteceu) segure requests por segundos
-// antes do circuit abrir.
-const REDIS_OP_TIMEOUT_MS = (() => {
-  const raw = Number(process.env.REDIS_OP_TIMEOUT_MS);
-  if (!Number.isFinite(raw) || raw <= 0) return 300;
-  return Math.min(Math.max(raw, 50), 1_000);
-})();
 
 // ─── L1 de emergência: Map em memória com LRU ───────────────────────────────
 const localCache = new Map(); // key → { value, expiresAt, sizeBytes }
@@ -594,6 +585,7 @@ export function cacheStats() {
     },
     limits: {
       redisOpTimeoutMs: REDIS_OP_TIMEOUT_MS,
+      redisCommandTimeoutMs: REDIS_COMMAND_TIMEOUT_MS,
       localMaxSize: LOCAL_MAX_SIZE,
       localMaxEntryBytes: LOCAL_MAX_ENTRY_BYTES,
     },
