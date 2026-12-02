@@ -432,7 +432,7 @@ export default function ResultDiscador() {
     [scopedRows],
   );
 
-  const hasData = filteredRows.length > 0;
+  const hasData = !loading && filteredRows.length > 0;
   const isEmpty = !loading && !hasData && !error;
   const hasActiveFilters =
     filters.equipe !== "todas" ||
@@ -568,7 +568,7 @@ export default function ResultDiscador() {
 
       {loading && (
         <div
-          className="fixed inset-0 z-[100] flex items-center justify-center gap-2 bg-white text-xs text-[#64748b]"
+          className="flex min-h-[240px] items-center justify-center gap-2 text-xs text-[#64748b]"
           role="status"
           aria-live="polite"
           aria-busy="true"
