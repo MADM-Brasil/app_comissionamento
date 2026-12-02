@@ -55,8 +55,10 @@ services:
       - backend
     networks:
       - internal
+      - dokploy
     labels:
       - "traefik.enable=true"
+      - "traefik.docker.network=dokploy-network"
       - "traefik.http.routers.frontend.rule=Host(`comissionamento.madmbrasil.com.br`)"
       - "traefik.http.routers.frontend.entrypoints=websecure"
       - "traefik.http.routers.frontend.tls.certresolver=letsencrypt"
@@ -65,6 +67,9 @@ services:
 networks:
   internal:
     driver: bridge
+  dokploy:
+    name: dokploy-network
+    external: true
   madm_armazenamento:
     name: ${MADM_ARMAZENAMENTO_DOCKER_NETWORK:-madm-shared}
     external: true
