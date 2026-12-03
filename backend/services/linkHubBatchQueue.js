@@ -38,6 +38,10 @@ const stats = {
 };
 
 const RULE_LABELS = Object.freeze({
+  reactivated_from_disqualified:
+    'Card reativado de Desqualificado para Em Contato, motivo da perda limpo.',
+  reassigned_owner_only:
+    'Responsável alterado; pipeline e etapa preservados.',
   moved_from_base_leads:
     'Card movido da Base de Leads para o destino, motivo da perda limpo.',
   reassigned_in_closer:
@@ -128,6 +132,18 @@ function describeFailure(error, attempts) {
 }
 
 function resolveRuleLabel(resultData) {
+  if (Boolean(resultData?.reactivatedFromDisqualified)) {
+    return {
+      regra: 'reactivated_from_disqualified',
+      mensagem: RULE_LABELS.reactivated_from_disqualified,
+    };
+  }
+  if (Boolean(resultData?.ownerOnly)) {
+    return {
+      regra: 'reassigned_owner_only',
+      mensagem: RULE_LABELS.reassigned_owner_only,
+    };
+  }
   const pipelineFinal = String(resultData?.pipeline || '');
   if (pipelineFinal === String(HUBSPOT_PIPELINE_QUINQUENIO_ID)) {
     return { regra: 'reassigned_in_quinquenio', mensagem: RULE_LABELS.reassigned_in_quinquenio };

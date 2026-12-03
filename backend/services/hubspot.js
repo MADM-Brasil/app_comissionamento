@@ -817,7 +817,8 @@ export async function garantirLeadNoCloser(
     ];
 
     const deals = allDeals.filter(d =>
-      relevantPipelines.includes(String(d.pipeline))
+      relevantPipelines.includes(String(d.pipeline)) ||
+      (String(d.pipeline) === PIPELINE_CLOSER_ID && String(d.stage) === STAGE_DESQUALIFICADO_ID)
     );
 
     if (deals.length > 1) {
@@ -1020,16 +1021,12 @@ async function reassignWithContext(dealId, ownerId, portalId, expectedCurrentCon
       const context = await getDealMovementContext(dealId, portalId);
       assertContext(expectedCurrentContext, context); assertContext(initial, context);
 
-      const destination = movementDestination(produto);
-      const moveFromBase = linkHub && context.pipeline === PIPELINE_BASE_LEADS_ID;
-      // [ISENÇÃO IR] isSpecialPipelineProduct cobre Quinquênio E Isenção.
-      // Antes só Quinquênio entrava aqui; Isenção caía no fallback e o card
-      // só trocava de owner sem mudar de pipeline.
-      const routeSpecialProduct = linkHub && isSpecialPipelineProduct(produto);
-      const shouldMove = moveFromBase || routeSpecialProduct;
-      const expectedPipeline = shouldMove ? destination.pipeline : context.pipeline;
-      const expectedStage = shouldMove ? destination.stage : context.stage;
-      if (shouldMove) await validateStage(expectedPipeline, expectedStage);
+      const reativarDesqualificado = linkHub &&
+        context.pipeline === PIPELINE_CLOSER_ID &&
+        context.stage === STAGE_DESQUALIFICADO_ID;
+      const expectedPipeline = context.pipeline;
+      const expectedStage = reativarDesqualificado ? STAGE_EM_CONTATO_ID : context.stage;
+      if (reativarDesqualificado) await validateStage(expectedPipeline, expectedStage);
 
       if (!linkHub) {
         const latest = await associationIds('deals', dealId, 'contacts');
@@ -1041,16 +1038,13 @@ async function reassignWithContext(dealId, ownerId, portalId, expectedCurrentCon
         dealWriteAttempted = true;
         await request(`/crm/v3/objects/deals/${dealId}`, { method: 'PATCH', body: { properties: {
           hubspot_owner_id: String(ownerId),
-          ...(shouldMove ? {
-            pipeline: expectedPipeline,
+          ...(reativarDesqualificado ? {
             dealstage: expectedStage,
             motivo_da_perda: '',
           } : {}),
-          ...(linkHub && produto ? { produto: optionalText(produto) } : {}),
         } } });
         dealUpdated = true; attemptedContactIds.push(contactId);
-        await updateContactOwner(contactId, ownerId, linkHub ? produto : null);
-        if (linkHub) await syncMovementProduct(dealId, contactId, produto);
+        await updateContactOwner(contactId, ownerId);
         const contact = await getContact(contactId, ['hubspot_owner_id']);
         if (String(contact.properties?.hubspot_owner_id || '') !== String(ownerId)) throw hubError('Proprietário do contato não confirmado.');
         completedContactIds.push(contactId);
@@ -1058,7 +1052,7 @@ async function reassignWithContext(dealId, ownerId, portalId, expectedCurrentCon
         if (finalContext.ownerId !== String(ownerId)) throw hubError('Proprietário final divergente.', { code: 'CONFIRMATION_FAILED' });
         if (finalContext.pipeline !== expectedPipeline || finalContext.stage !== expectedStage) {
           throw hubError(
-            shouldMove ? 'Pipeline/etapa final divergente após movimentação.'
+            reativarDesqualificado ? 'Etapa final divergente após reativação.'
               : 'Pipeline/etapa alterados indevidamente.',
             { code: 'CONFIRMATION_FAILED' }
           );
@@ -1075,7 +1069,7 @@ async function reassignWithContext(dealId, ownerId, portalId, expectedCurrentCon
           dealName: finalContext.dealName,
           link: hubspotRecordLink('deals', dealId),
 
-          // Localização atual (após a movimentação)
+          // Estado atual após a alteração.
           pipeline: finalContext.pipeline,
           pipelineNome: finalContext.pipelineNome,
           stage: finalContext.stage,
@@ -1091,7 +1085,12 @@ async function reassignWithContext(dealId, ownerId, portalId, expectedCurrentCon
           previousContactOwners,
           contactIds,
           lastUpdatedAt: finalContext.lastModifiedDate,
-          ...(linkHub ? { movedFromBaseLeads: moveFromBase, produto: produto || null } : {}),
+          ...(linkHub ? {
+            movedFromBaseLeads: false,
+            reactivatedFromDisqualified: reativarDesqualificado,
+            ownerOnly: !reativarDesqualificado,
+            produto: produto || null,
+          } : {}),
         };
       } catch (error) {
         error.partialResult = { dealId: String(dealId), dealWriteAttempted, dealUpdated, dealOutcomeUnknown: Boolean(error.outcomeUnknown && !dealUpdated),
