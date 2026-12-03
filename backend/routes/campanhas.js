@@ -209,8 +209,8 @@ function getWeekKey(dateStr) {
 // ============================================================
 // CAMPGANHOS_5_DIAS_2026 — substitui CAMPGANHOS_DIA_2026 quando ativa
 // ------------------------------------------------------------
-// Cada data_publicacao (validada) abre uma janela de 5 dias corridos:
-// [data_publicacao, data_publicacao + 4]. Os ganhos dos dias da janela
+// Multiplicador 0 mantém o período padrão de 5 dias. Um valor positivo
+// armazena a duração em dias; a API expõe o mínimo da primeira faixa. Os ganhos dos dias
 // são SOMADOS e avaliados pelas faixas de app_comissionamento.tabela_comissoes
 // (tipo = CAMPGANHOS_5_DIAS_2026). O registro só ativa a janela.
 // Dias dentro da janela NÃO recebem o valor da faixa diária.
@@ -238,10 +238,16 @@ function extractJanelas5Dias(rows) {
   }
   return Array.from(porInicio.entries())
     .sort(([a], [b]) => a.localeCompare(b))
-    .map(([inicio]) => ({
-      inicio,
-      fim: addDaysKey(inicio, CAMPANHA_5DIAS_DURACAO - 1),
-    }));
+    .map(([inicio, registros]) => {
+      const fins = registros
+        .map((row) => String(row.data_fim || '').slice(0, 10))
+        .filter(Boolean)
+        .sort();
+      return {
+        inicio,
+        fim: fins.pop() || addDaysKey(inicio, CAMPANHA_5DIAS_DURACAO - 1),
+      };
+    });
 }
 
 // Faixas definidas em app_comissionamento.tabela_comissoes
@@ -379,7 +385,18 @@ async function buscarCampanhas({ mes, grupo, tipo, somenteValidadas = false } = 
 
   if (mes) {
     params.push(mes);
-    query += ` AND TO_CHAR(data_publicacao::date, 'YYYY-MM') = $${params.length}`;
+    query += ` AND (
+      TO_CHAR(data_publicacao::date, 'YYYY-MM') = $${params.length}
+      OR (
+        UPPER(TRIM(tipo)) = '${CAMPANHA_5DIAS_TIPO}'
+        AND data_publicacao::date <= (DATE_TRUNC('month', TO_DATE($${params.length}, 'YYYY-MM')) + INTERVAL '1 month' - INTERVAL '1 day')::date
+        AND CASE
+          WHEN multiplicador > 0
+            THEN data_publicacao::date + TRUNC(multiplicador)::integer - 1
+          ELSE data_publicacao::date + ${CAMPANHA_5DIAS_DURACAO - 1}
+        END >= DATE_TRUNC('month', TO_DATE($${params.length}, 'YYYY-MM'))::date
+      )
+    )`;
   }
 
   if (somenteValidadas) {
@@ -405,7 +422,41 @@ async function buscarCampanhas({ mes, grupo, tipo, somenteValidadas = false } = 
   query += ` ORDER BY data_publicacao DESC, tipo`;
 
   const result = await db.query(query, params);
-  return result.rows;
+  const campaigns = result.rows;
+  const campanhas5Dias = campaigns.filter(c => (c.tipo || '').toUpperCase() === CAMPANHA_5DIAS_TIPO);
+  if (campanhas5Dias.length > 0) {
+    const faixaMin = await buscarPrimeiraFaixaMinima5Dias();
+    for (const campaign of campanhas5Dias) {
+      const inicio = campaign.data_publicacao instanceof Date
+        ? campaign.data_publicacao.toISOString().slice(0, 10)
+        : String(campaign.data_publicacao || '').slice(0, 10);
+      const dataFim = obterDataFimCampanha(inicio, campaign.multiplicador);
+      if (dataFim) campaign.data_fim = dataFim;
+      if (faixaMin != null) {
+        campaign.multiplicador = faixaMin;
+      }
+    }
+  }
+  return campaigns;
+}
+
+function obterDataFimCampanha(inicio, multiplicador) {
+  const duracao = Number(multiplicador);
+  if (!Number.isInteger(duracao) || duracao <= 0) return null;
+  return addDaysKey(inicio, duracao - 1);
+}
+
+async function buscarPrimeiraFaixaMinima5Dias() {
+  const { rows } = await storageQuery(
+    `SELECT faixa_min
+       FROM app_comissionamento.tabela_comissoes
+      WHERE UPPER(TRIM(tipo)) = $1
+      ORDER BY faixa_min ASC
+      LIMIT 1`,
+    [CAMPANHA_5DIAS_TIPO]
+  );
+  const faixaMin = Number(rows[0]?.faixa_min);
+  return Number.isFinite(faixaMin) && faixaMin > 0 ? faixaMin : null;
 }
 
 // ============================================================
@@ -500,7 +551,7 @@ router.post('/', requireAuth, async (req, res) => {
       return res.status(403).json({ success: false, error: 'Você não tem permissão para registrar campanhas.' });
     }
 
-    const { tipo, multiplicador, produto, data_publicacao, descricao } = req.body;
+    const { tipo, multiplicador, produto, data_publicacao, data_fim, descricao } = req.body;
     const tipoUp = String(tipo || '').toUpperCase();
 
     if (!tipo || !produto || !data_publicacao || !descricao) {
@@ -514,8 +565,36 @@ router.post('/', requireAuth, async (req, res) => {
 
     // ---------- Grupo GANHOS (CAMPGANHOS_2026 + subtipos) ----------
     if (grupo === 'ganhos') {
-      const isParent = tipoUp === CAMPGANHOS_2026_PARENT;
-      const faixaMin = Number(multiplicador);
+      let multiplicadorRegistro = Number(multiplicador);
+      let dataFim = null;
+      let faixaMinimaCampanha = null;
+      if (tipoUp === CAMPANHA_5DIAS_TIPO) {
+        const dataInicio = String(data_publicacao);
+        const fim = String(data_fim || '');
+        const isValidDate = (value) => {
+          if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+          const parsed = new Date(`${value}T00:00:00.000Z`);
+          return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
+        };
+        if (!isValidDate(dataInicio) || (fim && (!isValidDate(fim) || fim < dataInicio))) {
+          return res.status(400).json({
+            success: false,
+            error: 'data_fim deve ser uma data válida igual ou posterior à data_publicacao para CAMPGANHOS_5_DIAS_2026.',
+          });
+        }
+        dataFim = fim || null;
+        faixaMinimaCampanha = await buscarPrimeiraFaixaMinima5Dias();
+        if (faixaMinimaCampanha == null) {
+          return res.status(400).json({
+            success: false,
+            error: 'Não há faixa configurada para CAMPGANHOS_5_DIAS_2026.',
+          });
+        }
+        const duracaoEmMs = dataFim
+          ? new Date(`${dataFim}T00:00:00.000Z`).getTime() - new Date(`${dataInicio}T00:00:00.000Z`).getTime()
+          : 0;
+        multiplicadorRegistro = dataFim ? Math.round(duracaoEmMs / 86_400_000) + 1 : 0;
+      }
 
       // Faixas vêm de app_comissionamento.tabela_comissoes; o registro só ativa.
 
@@ -524,8 +603,12 @@ router.post('/', requireAuth, async (req, res) => {
            (tipo, multiplicador, produto, data_publicacao, descricao, validacao_financeiro)
          VALUES ($1, $2, $3, $4, $5, false)
          RETURNING tipo, multiplicador, produto, data_publicacao, descricao, validacao_financeiro`,
-        [tipo, Number.isFinite(faixaMin) ? faixaMin : 0, produto, data_publicacao, descricao]
+        [tipo, Number.isFinite(multiplicadorRegistro) ? multiplicadorRegistro : 0, produto, data_publicacao, descricao]
       );
+      if (tipoUp === CAMPANHA_5DIAS_TIPO) {
+        result.rows[0].multiplicador = faixaMinimaCampanha;
+        result.rows[0].data_fim = dataFim;
+      }
 
       const superAdminEmails = await getSuperAdminEmails();
       for (const adminEmail of superAdminEmails) {

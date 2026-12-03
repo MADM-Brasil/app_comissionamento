@@ -127,6 +127,7 @@ export interface Campaign {
   multiplicador: number;
   produto: string;
   data_publicacao: string;
+  data_fim?: string | null;
   descricao: string;
   validacao_financeiro: boolean;
 }
