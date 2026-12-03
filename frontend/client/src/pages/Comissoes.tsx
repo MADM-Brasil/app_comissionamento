@@ -531,7 +531,8 @@ function formatWeekRange(weekKey: string): string {
 
 // ============================================================
 //  CAMPGANHOS_5_DIAS_2026 — substitui CAMPGANHOS_DIA_2026 quando ativa.
-//  Janela de 5 dias corridos a partir da data_publicacao; os ganhos
+//  Período configurado a partir da data_publicacao; campanhas sem fim
+//  configurado mantêm a janela de 5 dias. Os ganhos
 //  da janela são somados e avaliados pelas faixas da tabela_comissoes.
 // ============================================================
 function addDaysKey(dateKey: string, n: number): string {
@@ -552,10 +553,17 @@ function extractJanelas5Dias(campaigns: Campaign[]) {
   }
   return Array.from(porInicio.entries())
     .sort(([a], [b]) => a.localeCompare(b))
-    .map(([inicio]) => ({
-      inicio,
-      fim: addDaysKey(inicio, CAMPANHA_5DIAS_DURACAO - 1),
-    }));
+    .map(([inicio, registros]) => {
+      const dataFim = registros
+        .map((c) => String(c.data_fim || "").slice(0, 10))
+        .filter(Boolean)
+        .sort()
+        .pop();
+      return {
+        inicio,
+        fim: dataFim || addDaysKey(inicio, CAMPANHA_5DIAS_DURACAO - 1),
+      };
+    });
 }
 
 function calcularCampGanhos2026(

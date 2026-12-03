@@ -70,6 +70,13 @@ const formatDateOnly = (dateStr: string): string => {
   return `${day}/${month}/${year}`;
 };
 
+const addDaysToDateKey = (dateStr: string, days: number): string => {
+  const date = new Date(`${dateStr.slice(0, 10)}T00:00:00Z`);
+  if (Number.isNaN(date.getTime())) return dateStr;
+  date.setUTCDate(date.getUTCDate() + days);
+  return date.toISOString().slice(0, 10);
+};
+
 function formatMonthYear(dateStr: string): string {
   if (!dateStr || !/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return '--';
   const [year, month] = dateStr.split('-');
@@ -163,6 +170,7 @@ export default function Configuration() {
   const [campanhaMultiplicador, setCampanhaMultiplicador] = useState<number>(3.0);
   const [campanhaProduto, setCampanhaProduto] = useState<string>("Todos");
   const [campanhaDescricao, setCampanhaDescricao] = useState<string>("");
+  const [campanhaDataFim, setCampanhaDataFim] = useState<string>("");
 
   const [mostrarCampanhas, setMostrarCampanhas] = useState(false);
   const [campanhasRegistradas, setCampanhasRegistradas] = useState<Array<{
@@ -170,6 +178,7 @@ export default function Configuration() {
     multiplicador: number;
     produto: string;
     data_publicacao: string;
+    data_fim?: string | null;
     descricao: string;
     validacao_financeiro: boolean;
   }>>([]);
@@ -694,6 +703,7 @@ export default function Configuration() {
           multiplicador: Number(c.multiplicador),
           produto: c.produto || 'Todos',
           data_publicacao: c.data_publicacao,
+          data_fim: c.data_fim,
           descricao: c.descricao,
           validacao_financeiro: Boolean(c.validacao_financeiro),
         })));
@@ -715,12 +725,24 @@ export default function Configuration() {
 
   const handleRegistrarCampanha = async () => {
     try {
+      if (
+        campanhaCategoria === "CAMPGANHOS_5_DIAS_2026" &&
+        campanhaDataFim &&
+        campanhaDataFim < new Date().toISOString().slice(0, 10)
+      ) {
+        toast.error('A data final da campanha deve ser hoje ou uma data futura.');
+        return;
+      }
+
       const headers = await getCsrfHeaders();
       const body = {
         tipo: campanhaCategoria,
         multiplicador: isCampGanhos ? 0 : campanhaMultiplicador,
         produto: isCampGanhos ? 'Todos' : campanhaProduto,
         data_publicacao: new Date().toISOString().slice(0, 10),
+        ...(campanhaCategoria === "CAMPGANHOS_5_DIAS_2026" && campanhaDataFim
+          ? { data_fim: campanhaDataFim }
+          : {}),
         descricao: isCampGanhosParent
           ? 'Ativação da campanha mensal de ganhos'
           : isCampGanhos
@@ -904,7 +926,7 @@ export default function Configuration() {
                       <option value="CAMPGANHOS_MEN_2026">CAMPGANHOS_MEN_2026</option>
                       <option value="CAMPGANHOS_SEM_2026_SUPER">CAMPGANHOS_SEM_2026_SUPER</option>
                       <option value="CAMPGANHOS_MEN_2026_SUPER">CAMPGANHOS_MEN_2026_SUPER</option>
-                      <option value="CAMPGANHOS_5_DIAS_2026">CAMPGANHOS_5_DIAS_2026 · 5 dias (substitui diário)</option>
+                      <option value="CAMPGANHOS_5_DIAS_2026">CAMPGANHOS_5_DIAS_2026</option>
                     </optgroup>
                   </select>
                 </div>
@@ -922,6 +944,8 @@ export default function Configuration() {
                     <div className="px-3 py-2 text-sm rounded-lg border border-[#e2e8f0] bg-[#f8fafc] text-[#64748b]">
                       {isCampGanhosParent
                         ? "A ativação será aprovada separadamente."
+                        : campanhaCategoria === "CAMPGANHOS_5_DIAS_2026"
+                          ? "Mínimo da primeira faixa definido automaticamente."
                         : "Faixas já definidas na tabela de comissões."}
                     </div>
                   ) : isAssinados ? (
@@ -975,6 +999,22 @@ export default function Configuration() {
                 </div>
               </div>
 
+              {campanhaCategoria === "CAMPGANHOS_5_DIAS_2026" && (
+                <div className="mt-4 max-w-sm">
+                  <label htmlFor="campanhaDataFim" className="block text-xs font-medium text-[#64748b] mb-1">
+                    Último dia da campanha
+                  </label>
+                  <input
+                    id="campanhaDataFim"
+                    type="date"
+                    min={new Date().toISOString().slice(0, 10)}
+                    aria-label="Último dia da campanha (opcional)"
+                    value={campanhaDataFim}
+                    onChange={(e) => setCampanhaDataFim(e.target.value)}
+                    className="w-full px-3 py-2 text-sm rounded-lg border border-[#e2e8f0] bg-white focus:outline-none focus:ring-2 focus:ring-[#2F6FED]/20"
+                  />
+                </div>
+              )}
 
               {!isCampGanhos && <div className="mt-4">
                 <label htmlFor="campanhaDescricao" className="block text-xs font-medium text-[#64748b] mb-1">
@@ -1035,7 +1075,7 @@ export default function Configuration() {
                     <table className="simple-table">
                       <thead>
                         <tr>
-                          <th className="text-left">Data</th>
+                          <th className="text-left">Data / período</th>
                           <th className="text-left">Categoria</th>
                           <th className="text-center">Multiplicador</th>
                           <th className="text-left">Produto</th>
@@ -1053,10 +1093,15 @@ export default function Configuration() {
                           })
                           .map((camp) => {
                             const chave = `${camp.tipo}-${camp.data_publicacao}-${camp.produto}`;
+                            const dataFimCampanha = camp.tipo === "CAMPGANHOS_5_DIAS_2026"
+                              ? camp.data_fim || addDaysToDateKey(camp.data_publicacao, 4)
+                              : null;
                             return (
                               <tr key={chave}>
                                 <td className="text-xs text-[#64748b]">
-                                  {formatDateOnly(camp.data_publicacao)}
+                                  {dataFimCampanha
+                                    ? `${formatDateOnly(camp.data_publicacao)} a ${formatDateOnly(dataFimCampanha)}`
+                                    : formatDateOnly(camp.data_publicacao)}
                                 </td>
                                 <td className="text-xs font-medium">{camp.tipo}</td>
                                 <td className="text-center text-xs font-bold">
