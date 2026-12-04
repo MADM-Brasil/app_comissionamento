@@ -39,6 +39,8 @@ import {
   LEVELS,
 } from "@/lib/accessControl";
 
+const HISTORY_REFRESH_INTERVAL_MS = 60_000;
+
 // ---------------------- safeJson ----------------------
 async function safeJson(res: Response): Promise<any> {
   const contentType = (res.headers.get("content-type") || "").toLowerCase();
@@ -818,10 +820,9 @@ function MovimentacaoTab() {
     const hasPending = movements.some(
       (m) => m.status === "pendente" || m.status === "processando",
     );
-    if (!hasPending) return;
     const intervalId = setInterval(() => {
-      loadUserHistory();
-    }, 10000);
+      if (document.visibilityState === "visible") loadUserHistory();
+    }, hasPending ? 10000 : HISTORY_REFRESH_INTERVAL_MS);
     return () => clearInterval(intervalId);
   }, [movements, loadUserHistory]);
 
@@ -2028,13 +2029,13 @@ function ReportarTab() {
   });
   const [saving, setSaving] = useState(false);
 
-  const loadUserReports = async () => {
+  const loadUserReports = useCallback(async (showLoading = true) => {
     if (!currentUser?.email) {
       setLoadingReports(false);
       return;
     }
     try {
-      setLoadingReports(true);
+      if (showLoading) setLoadingReports(true);
       setLoadError(null);
       const res = await fetch(`${API_BASE}/suporte/ticket-suporte?solicitante_email=${encodeURIComponent(currentUser.email)}`, {
         credentials: "include",
@@ -2066,13 +2067,20 @@ function ReportarTab() {
     } finally {
       setLoadingReports(false);
     }
-  };
+  }, [currentUser?.email]);
 
   useEffect(() => {
-    if (currentUser?.email) loadUserReports();
-    else setLoadingReports(false);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentUser?.email]);
+    if (!currentUser?.email) {
+      setLoadingReports(false);
+      return;
+    }
+
+    loadUserReports();
+    const intervalId = setInterval(() => {
+      if (document.visibilityState === "visible") loadUserReports(false);
+    }, HISTORY_REFRESH_INTERVAL_MS);
+    return () => clearInterval(intervalId);
+  }, [currentUser?.email, loadUserReports]);
 
   const statusReportePermiteEdicao = (r: ReportItem): boolean => {
     return !STATUS_REPORTE_BLOQUEIA_EDICAO.has(normalizeStatus(r.status));
@@ -2460,7 +2468,7 @@ ${report.observacao_sales_ops ? `\nObs. Comercial:\n${report.observacao_sales_op
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={loadUserReports}
+              onClick={() => loadUserReports()}
               disabled={loadingReports}
               className="text-sm bg-[#f1f5f9] px-3 py-1 rounded flex items-center gap-1 hover:bg-[#e2e8f0] disabled:opacity-50"
               title="Recarregar os reportes"
@@ -2971,7 +2979,10 @@ function MovimentacoesSuporteTab() {
 
   useEffect(() => {
     carregarTickets();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    const intervalId = setInterval(() => {
+      if (document.visibilityState === "visible") carregarTickets();
+    }, HISTORY_REFRESH_INTERVAL_MS);
+    return () => clearInterval(intervalId);
   }, []);
 
   const openEditModal = (ticket: TicketMovimentacao) => {
@@ -3556,7 +3567,10 @@ function ReportesSuporteTab() {
 
   useEffect(() => {
     carregarReportes();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    const intervalId = setInterval(() => {
+      if (document.visibilityState === "visible") carregarReportes();
+    }, HISTORY_REFRESH_INTERVAL_MS);
+    return () => clearInterval(intervalId);
   }, []);
 
   const assuntosDisponiveis = useMemo(() => {
@@ -4029,7 +4043,10 @@ function CoordenadorTab({ initialTicketId }: { initialTicketId?: number | null }
 
   useEffect(() => {
     carregar();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    const intervalId = setInterval(() => {
+      if (document.visibilityState === "visible") carregar();
+    }, HISTORY_REFRESH_INTERVAL_MS);
+    return () => clearInterval(intervalId);
   }, []);
 
   useEffect(() => {
