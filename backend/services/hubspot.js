@@ -212,6 +212,30 @@ async function resolveDealNames(pipelineId, stageId) {
   };
 }
 
+function normalizeStageName(value) {
+  return optionalText(value)
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim()
+    .toLowerCase();
+}
+
+async function isDisqualifiedStage(deal) {
+  if (String(deal?.stage || '') === STAGE_DESQUALIFICADO_ID) return true;
+  if (!deal?.pipeline || !deal?.stage) return false;
+  const { stageNome } = await resolveDealNames(deal.pipeline, deal.stage);
+  return normalizeStageName(stageNome) === 'desqualificado';
+}
+
+function reactivationStageForPipeline(pipeline) {
+  const stages = {
+    [PIPELINE_CLOSER_ID]: STAGE_EM_CONTATO_ID,
+    [PIPELINE_QUINQUENIO_ID]: STAGE_QUINQUENIO_EM_CONTATO_ID,
+    [PIPELINE_ISENCAO_IR_ID]: STAGE_ISENCAO_IR_EM_CONTATO_ID,
+  };
+  return stages[String(pipeline)] || null;
+}
+
 async function enrichDealsWithNames(deals = []) {
   if (!Array.isArray(deals) || deals.length === 0) return deals;
   const uniquePipelines = [...new Set(deals.map((d) => String(d.pipeline)).filter(Boolean))];
@@ -816,10 +840,14 @@ export async function garantirLeadNoCloser(
       String(destination.pipeline),
     ];
 
-    const deals = allDeals.filter(d =>
-      relevantPipelines.includes(String(d.pipeline)) ||
-      (String(d.pipeline) === PIPELINE_CLOSER_ID && String(d.stage) === STAGE_DESQUALIFICADO_ID)
-    );
+    const deals = allDeals.filter(d => relevantPipelines.includes(String(d.pipeline)));
+    if (!relevantPipelines.includes(PIPELINE_CLOSER_ID)) {
+      const closerDeals = allDeals.filter(d => String(d.pipeline) === PIPELINE_CLOSER_ID);
+      const disqualifiedCloserDeals = await Promise.all(
+        closerDeals.map(async d => (await isDisqualifiedStage(d)) ? d : null)
+      );
+      deals.push(...disqualifiedCloserDeals.filter(Boolean));
+    }
 
     if (deals.length > 1) {
       return resultado(null, {
@@ -830,10 +858,14 @@ export async function garantirLeadNoCloser(
     }
 
     let deal = deals[0] || null, rule;
+    const dealIsDisqualified = deal &&
+      String(deal.pipeline) !== PIPELINE_BASE_LEADS_ID
+      ? await isDisqualifiedStage(deal)
+      : false;
 
     if (!deal) rule = 'created_and_moved';
     else if (String(deal.pipeline) === PIPELINE_BASE_LEADS_ID) rule = 'base_to_closer';
-    else if (String(deal.stage) === STAGE_DESQUALIFICADO_ID) rule = 'desqualificado_to_em_contato';
+    else if (dealIsDisqualified) rule = 'desqualificado_to_em_contato';
     else if (!deal.ownerId) rule = 'closer_without_owner';
     else if (String(deal.ownerId) === String(ownerId)) {
       try {
@@ -1021,11 +1053,12 @@ async function reassignWithContext(dealId, ownerId, portalId, expectedCurrentCon
       const context = await getDealMovementContext(dealId, portalId);
       assertContext(expectedCurrentContext, context); assertContext(initial, context);
 
-      const reativarDesqualificado = linkHub &&
-        context.pipeline === PIPELINE_CLOSER_ID &&
-        context.stage === STAGE_DESQUALIFICADO_ID;
+      const reactivationStage = linkHub && await isDisqualifiedStage(context)
+        ? reactivationStageForPipeline(context.pipeline)
+        : null;
+      const reativarDesqualificado = Boolean(reactivationStage);
       const expectedPipeline = context.pipeline;
-      const expectedStage = reativarDesqualificado ? STAGE_EM_CONTATO_ID : context.stage;
+      const expectedStage = reativarDesqualificado ? reactivationStage : context.stage;
       if (reativarDesqualificado) await validateStage(expectedPipeline, expectedStage);
 
       if (!linkHub) {
