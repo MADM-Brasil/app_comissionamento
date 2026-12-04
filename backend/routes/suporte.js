@@ -244,12 +244,18 @@ router.use(asyncRoute(async (req, res, next) => {
 }));
 
 // Bloqueia JURIDICO em rotas que exigem SUPERVISAO+.
-// Aplicado a todas as rotas EXCETO as duas de Busca Cliente.
 function requireNonJuridico(req, res, next) {
   if (req.supportIsJuridico) {
     return next(fail(403, 'Nível de acesso insuficiente para esta operação.'));
   }
   next();
+}
+
+function requireReportAccess(req, res, next) {
+  if (req.supportIsJuridico || req.supportLevel >= accessControl.LEVELS.SUPERVISAO) {
+    return next();
+  }
+  next(fail(403, 'Nível de acesso insuficiente para esta operação.'));
 }
 
 // Verifica se o usuário tem acesso administrativo
@@ -1143,7 +1149,7 @@ router.get('/tickets-movimentacao', requireNonJuridico, asyncRoute(async (req, r
 }));
 
 // ---------------------- Reportes ----------------------
-router.get('/ticket-suporte', requireNonJuridico, asyncRoute(async (req, res) => {
+router.get('/ticket-suporte', requireReportAccess, asyncRoute(async (req, res) => {
   const scope = historyScope(req);
   const { page, limit, offset } = pageParams(req.query);
   const result = await pool.query(`
@@ -1253,7 +1259,7 @@ async function enviarAnexoReporte(req, res) {
 // ============================================================
 // POST /ticket-suporte — Reportar problema
 // ============================================================
-router.post('/ticket-suporte', requireNonJuridico, upload.array('arquivos', 5), asyncRoute(async (req, res) => {
+router.post('/ticket-suporte', requireReportAccess, upload.array('arquivos', 5), asyncRoute(async (req, res) => {
   const title = text(req.body.titulo, 'Título', { required: true, max: 500 });
   const subject = text(req.body.assunto, 'Assunto', { required: true, max: 500 });
   const description = text(req.body.descricao, 'Descrição', { required: true, max: 50000 });
