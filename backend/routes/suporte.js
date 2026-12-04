@@ -1150,6 +1150,7 @@ router.get('/tickets-movimentacao', requireNonJuridico, asyncRoute(async (req, r
 
 // ---------------------- Reportes ----------------------
 router.get('/ticket-suporte', requireReportAccess, asyncRoute(async (req, res) => {
+  res.set('Cache-Control', 'no-store');
   const scope = historyScope(req);
   const { page, limit, offset } = pageParams(req.query);
   const result = await pool.query(`

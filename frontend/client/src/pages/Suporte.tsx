@@ -2039,6 +2039,7 @@ function ReportarTab() {
       setLoadError(null);
       const res = await fetch(`${API_BASE}/suporte/ticket-suporte?solicitante_email=${encodeURIComponent(currentUser.email)}`, {
         credentials: "include",
+        cache: "no-store",
       });
       if (!res.ok) throw new Error(`Erro ${res.status}: ${res.statusText}`);
       const data = await safeJson(res);
@@ -2055,7 +2056,7 @@ function ReportarTab() {
           equipe: ticket.equipe_nome,
           status: (ticket.status || "ENVIADO") as ReportStatus,
           observacao_sales_ops: ticket.observacao_sales_ops || "",
-          ultimaAtualizacao: ticket.criado_em,
+          ultimaAtualizacao: ticket.atualizado_em || ticket.criado_em,
         }));
         setReports(mapped);
       } else {
@@ -2079,7 +2080,14 @@ function ReportarTab() {
     const intervalId = setInterval(() => {
       if (document.visibilityState === "visible") loadUserReports(false);
     }, HISTORY_REFRESH_INTERVAL_MS);
-    return () => clearInterval(intervalId);
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "visible") loadUserReports(false);
+    };
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    return () => {
+      clearInterval(intervalId);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
   }, [currentUser?.email, loadUserReports]);
 
   const statusReportePermiteEdicao = (r: ReportItem): boolean => {
