@@ -171,12 +171,12 @@ const PERMISSIONS: Record<Level, FullPermissions> = {
     canAccessReports: false, canAccessConfiguration: false, canViewTeam: false,
     canEditConfiguration: false, canEditBonus: false, canGenerateNextMonth: false,
     canExportData: false, filterLocked: true, lockedTeam: true, lockedCollaborator: true,
-    description: 'Acesso somente à Busca Cliente do Suporte',
+    description: 'Acesso à Busca Cliente e Reportar do Suporte',
 
     canAccessSuporte: true,
     canAccessSuporteBuscaCliente: true,
     canAccessSuporteMovimentar: false,
-    canAccessSuporteReportar: false,
+    canAccessSuporteReportar: true,
     canAccessSuporteSalesOps: false,
   },
 

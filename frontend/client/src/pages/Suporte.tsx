@@ -526,7 +526,7 @@ export default function Suporte() {
   const canAccessPage = accessLevel >= LEVELS.SUPERVISAO || isJuridico;
 
   useEffect(() => {
-    if (isJuridico && activeTab !== "busca") setActiveTab("busca");
+    if (isJuridico && activeTab !== "busca" && activeTab !== "reportar") setActiveTab("busca");
   }, [isJuridico, activeTab]);
 
   if (!canAccessPage) return <Redirect to="/" />;
@@ -539,7 +539,7 @@ export default function Suporte() {
   if (canSeeCoordenadorTab) tabs.push({ id: "coordenador", label: "Visão Coordenador", icon: AlertTriangle });
   if (isAdmin) tabs.push({ id: "salesops", label: "Visão SalesOps", icon: ChartNoAxesCombined });
 
-  const visibleTabs = isJuridico ? tabs.filter((t) => t.id === "busca") : tabs;
+  const visibleTabs = isJuridico ? tabs.filter((t) => t.id === "busca" || t.id === "reportar") : tabs;
 
   return (
     <DashboardLayout title="Suporte Operacional" subtitle="Movimentação de leads e reporte de problemas">
@@ -563,7 +563,7 @@ export default function Suporte() {
 
       {activeTab === "movimentacao" && !isJuridico && <MovimentacaoTab />}
       {activeTab === "busca" && <BuscaClienteTab />}
-      {activeTab === "reportar" && !isJuridico && <ReportarTab />}
+      {activeTab === "reportar" && <ReportarTab />}
       {activeTab === "coordenador" && canSeeCoordenadorTab && !isJuridico && (
         <CoordenadorTab initialTicketId={focusTicketId} />
       )}
@@ -1992,6 +1992,7 @@ function ReportarTab() {
   const { currentUser } = useAppStore();
   const { currentUser: accessUser } = useAccessControl();
   const accessLevel = getSupportAccessLevel(accessUser);
+  const isJuridico = accessLevel === LEVELS.JURIDICO;
   const isCoordOrAdmin = accessLevel >= LEVELS.COORDENADOR;
   const isSupervisor = accessLevel === LEVELS.SUPERVISAO;
   const isAssessorPlus = accessLevel === LEVELS.ASSESSOR_PLUS;
@@ -2543,7 +2544,7 @@ ${report.observacao_sales_ops ? `\nObs. Comercial:\n${report.observacao_sales_op
                                 <Lock className="w-4 h-4" />
                               </span>
                             ))}
-                          {canCancel && (
+                          {canCancel && !isJuridico && (
                             <button type="button" onClick={() => cancelRequest(r.id)} className="text-red-500 hover:text-red-700" title="Cancelar solicitação">
                               <Ban className="w-4 h-4" />
                             </button>
