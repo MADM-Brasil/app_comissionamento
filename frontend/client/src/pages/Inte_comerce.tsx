@@ -230,6 +230,47 @@ function getMonthPeriod(month: string, today: string, maxDay?: number | null) {
   return { start, end };
 }
 
+type AvailableWeek = { value: string; start: string; end: string; label: string };
+type WeekOption = AvailableWeek & { month: string; optionLabel: string };
+
+function getAvailableWeeks(month: string, today: string, minimum: string): AvailableWeek[] {
+  const [year, monthNumber] = month.split("-").map(Number);
+  const monthStart = `${month}-01`;
+  const nextMonth = new Date(Date.UTC(year, monthNumber, 1)).toISOString().slice(0, 10);
+  const tomorrow = new Date(Date.parse(`${today}T00:00:00Z`) + 86_400_000)
+    .toISOString().slice(0, 10);
+  const availableStart = monthStart < minimum ? minimum : monthStart;
+  const availableEnd = nextMonth < tomorrow ? nextMonth : tomorrow;
+  if (availableStart >= availableEnd) return [];
+
+  const firstDay = new Date(`${monthStart}T00:00:00Z`);
+  firstDay.setUTCDate(firstDay.getUTCDate() - ((firstDay.getUTCDay() + 6) % 7));
+
+  const weeks: AvailableWeek[] = [];
+  for (
+    const weekStart = firstDay;
+    weekStart.toISOString().slice(0, 10) < availableEnd;
+    weekStart.setUTCDate(weekStart.getUTCDate() + 7)
+  ) {
+    const weekStartIso = weekStart.toISOString().slice(0, 10);
+    const weekEnd = new Date(weekStart);
+    weekEnd.setUTCDate(weekEnd.getUTCDate() + 7);
+    const weekEndIso = weekEnd.toISOString().slice(0, 10);
+    const start = weekStartIso < availableStart ? availableStart : weekStartIso;
+    const end = weekEndIso > availableEnd ? availableEnd : weekEndIso;
+    const lastDay = new Date(Date.parse(`${end}T00:00:00Z`) - 86_400_000)
+      .toISOString().slice(0, 10);
+
+    weeks.push({
+      value: weekStartIso,
+      start,
+      end,
+      label: `${dateBr(start)} a ${dateBr(lastDay)}`,
+    });
+  }
+  return weeks;
+}
+
 // ───────────────────────────────────────────────────────────
 type DailyPoint = {
   date: string; fullDate: string; leads: number;
@@ -629,7 +670,12 @@ export default function Inte_commerce() {
   const { collaborators } = useAppStore();
   const [today] = useState(() => new Intl.DateTimeFormat("en-CA", { timeZone: "America/Sao_Paulo" }).format(new Date()));
   const [viewMode, setViewMode] = useState<"safra" | "producao">("safra");
+  const [periodGranularity, setPeriodGranularity] = useState<"day" | "week" | "month">("month");
   const [selectedMonth, setSelectedMonth] = useState(today.slice(0, 7));
+  const [selectedDay, setSelectedDay] = useState<string | null>(null);
+  const [selectedWeek, setSelectedWeek] = useState<string | null>(null);
+  const [comparisonDay, setComparisonDay] = useState<string | null>(null);
+  const [comparisonWeek, setComparisonWeek] = useState<string | null>(null);
   const [comparisonMonth, setComparisonMonth] = useState<string | null>(null);
   const [filtersReady, setFiltersReady] = useState(false);
 
@@ -645,18 +691,91 @@ export default function Inte_commerce() {
   // ─────────────────────────────────────────────────────────────
   const [modeChangeInProgress, setModeChangeInProgress] = useState(false);
 
+  const dateLimits = useMemo(
+    () => getInteComerceDateLimits(new Date(`${today}T12:00:00`), 24),
+    [today],
+  );
+  const weekOptions = useMemo(() => {
+    const options: WeekOption[] = [];
+    const lastMonth = today.slice(0, 7);
+    let month = dateLimits.minimum.slice(0, 7);
+
+    while (month <= lastMonth) {
+      const monthWeeks = getAvailableWeeks(month, today, dateLimits.minimum);
+      monthWeeks.forEach((week, index) => {
+        const shortDate = (date: string) => `${date.slice(8, 10)}/${date.slice(5, 7)}`;
+        options.push({
+          ...week,
+          month,
+          optionLabel: `${month.slice(5, 7)}/${month.slice(2, 4)} · S${index + 1} (${shortDate(week.start)}–${shortDate(new Date(Date.parse(`${week.end}T00:00:00Z`) - 86_400_000).toISOString().slice(0, 10))})`,
+        });
+      });
+
+      const [year, monthNumber] = month.split("-").map(Number);
+      month = new Date(Date.UTC(year, monthNumber, 1)).toISOString().slice(0, 7);
+    }
+
+    return options;
+  }, [dateLimits.minimum, today]);
+  const weekOptionsByMonth = useMemo(() => {
+    const groups = new Map<string, WeekOption[]>();
+    for (const week of weekOptions) {
+      const group = groups.get(week.month) ?? [];
+      group.push(week);
+      groups.set(week.month, group);
+    }
+    return Array.from(groups.entries());
+  }, [weekOptions]);
+  const availableWeeks = useMemo(
+    () => weekOptions.filter((week) => week.month === selectedMonth),
+    [selectedMonth, weekOptions],
+  );
+  const comparisonWeeks = useMemo(
+    () => comparisonMonth
+      ? weekOptions.filter((week) => week.month === comparisonMonth)
+      : [],
+    [comparisonMonth, weekOptions],
+  );
+  const activeWeek = availableWeeks.find((week) => week.value === selectedWeek)
+    ?? availableWeeks.find((week) => week.start <= today && today < week.end)
+    ?? availableWeeks[availableWeeks.length - 1]
+    ?? null;
+  const activeComparisonWeek = comparisonWeeks.find((week) => week.value === comparisonWeek) ?? null;
+
   const reportPeriod = useMemo(() => {
-    const limits = getInteComerceDateLimits(new Date(`${today}T12:00:00`), 24);
+    if (periodGranularity === "day") {
+      if (!selectedDay) {
+        return { start: "", end: "", clipped: false, unavailable: true, limits: dateLimits };
+      }
+      const end = new Date(Date.parse(`${selectedDay}T00:00:00Z`) + 86_400_000)
+        .toISOString().slice(0, 10);
+      return {
+        start: selectedDay, end, clipped: false,
+        unavailable: selectedDay < dateLimits.minimum || selectedDay > today,
+        limits: dateLimits,
+      };
+    }
+
+    if (periodGranularity === "week") {
+      return {
+        start: activeWeek?.start || "",
+        end: activeWeek?.end || "",
+        clipped: false,
+        unavailable: !activeWeek,
+        limits: dateLimits,
+      };
+    }
+
     const [year, month] = selectedMonth.split("-").map(Number);
     const start = `${selectedMonth}-01`;
     const nextMonth = new Date(Date.UTC(year, month, 1)).toISOString().slice(0, 10);
-    const end = nextMonth < limits.maximumExclusive ? nextMonth : limits.maximumExclusive;
+    const end = nextMonth < dateLimits.maximumExclusive ? nextMonth : dateLimits.maximumExclusive;
     return {
       start, end, clipped: false,
-      unavailable: selectedMonth > today.slice(0, 7) || start < limits.minimum || end <= start,
-      limits,
+      unavailable: selectedMonth > today.slice(0, 7) || start < dateLimits.minimum || end <= start,
+      limits: dateLimits,
     };
-  }, [selectedMonth, today]);
+  }, [activeWeek, dateLimits, periodGranularity, selectedDay, selectedMonth, today]);
 
   // Último dia considerado no mês de referência quando ele ainda não terminou
   // (mês atual). Mês completo → null (compara o mês inteiro).
@@ -668,10 +787,25 @@ export default function Inte_commerce() {
     return new Date(Date.parse(`${reportPeriod.end}T00:00:00Z`) - 86_400_000).getUTCDate();
   }, [reportPeriod, selectedMonth]);
 
-  const comparisonPeriod = useMemo(
-    () => (comparisonMonth ? getMonthPeriod(comparisonMonth, today, referenceDayLimit) : null),
-    [comparisonMonth, today, referenceDayLimit],
-  );
+  const comparisonPeriod = useMemo(() => {
+    if (periodGranularity === "day") {
+      if (!comparisonDay || comparisonDay < dateLimits.minimum || comparisonDay > today) return null;
+      const end = new Date(Date.parse(`${comparisonDay}T00:00:00Z`) + 86_400_000)
+        .toISOString().slice(0, 10);
+      return { start: comparisonDay, end };
+    }
+
+    if (periodGranularity === "week") {
+      return activeComparisonWeek
+        ? { start: activeComparisonWeek.start, end: activeComparisonWeek.end }
+        : null;
+    }
+
+    return comparisonMonth ? getMonthPeriod(comparisonMonth, today, referenceDayLimit) : null;
+  }, [
+    activeComparisonWeek, comparisonDay, comparisonMonth, dateLimits.minimum,
+    periodGranularity, referenceDayLimit, today,
+  ]);
 
   const [filters, setFilters] = useState<FiltersState>({
     equipe: "todas", colaborador: "todos", produto: "Todos", unidadeId: undefined,
@@ -944,6 +1078,18 @@ export default function Inte_commerce() {
   const hasComparison = !!comparisonResult;
 
   const seriesData = useMemo(() => {
+    if (periodGranularity !== "month") {
+      return daily.map((d, index) => {
+        const comp = comparisonDaily[index];
+        return {
+          dayOfMonth: d.dia.slice(-2), date: d.dia,
+          received: d.recebidos, signed: d.assinados_ate_corte,
+          receivedComp: comp?.recebidos ?? null,
+          signedComp: comp?.assinados_ate_corte ?? null,
+        };
+      });
+    }
+
     const compByDom = new Map<string, InteComerceDaily>();
     for (const d of comparisonDaily) compByDom.set(d.dia.slice(-2), d);
     return daily.map((d) => {
@@ -956,7 +1102,7 @@ export default function Inte_commerce() {
         signedComp: comp?.assinados_ate_corte ?? null,
       };
     });
-  }, [daily, comparisonDaily]);
+  }, [daily, comparisonDaily, periodGranularity]);
 
   const dailyChartData = useMemo(() => {
     return dailySeries.map((d) => ({
@@ -1286,6 +1432,17 @@ export default function Inte_commerce() {
     });
   }, [viewMode, safraComparison, productionComparison, hasComparison, comparisonOverview]);
 
+  const currentPeriodLabel = periodGranularity === "day"
+    ? `Dia ${dateBr(reportPeriod.start)}`
+    : periodGranularity === "week"
+      ? `Semana ${activeWeek?.label ?? ""}`
+      : `Total ${selectedMonth}${selectedMonth === today.slice(0, 7) ? " · até hoje" : ""}`;
+  const comparedPeriodLabel = periodGranularity === "day"
+    ? `Dia ${comparisonDay ? dateBr(comparisonDay) : ""}`
+    : periodGranularity === "week"
+      ? `Semana ${activeComparisonWeek?.label ?? ""}`
+      : `Total ${comparisonMonth ?? ""}`;
+
   const handleExportCsv = () => {
     if (filteredTable.length === 0) return;
     const header = [
@@ -1317,8 +1474,8 @@ export default function Inte_commerce() {
   const handleExportComparison = () => {
     if (comparisonTableRows.length === 0) return;
     const hasComp = hasComparison;
-    const header = ["Indicador", "Total mês"];
-    if (hasComp) header.push("Total comparação", "Variação");
+    const header = ["Indicador", currentPeriodLabel];
+    if (hasComp) header.push(comparedPeriodLabel, "Variação");
     const rows = comparisonTableRows.map((r) => {
       const row: (string | number)[] = [r.label];
       row.push(r.monthValue == null ? "" : r.monthValue);
@@ -1339,7 +1496,7 @@ export default function Inte_commerce() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `comparativo_${viewMode}_${selectedMonth}${comparisonMonth ? `_vs_${comparisonMonth}` : ""}.csv`;
+    a.download = `comparativo_${viewMode}_${reportPeriod.start || selectedMonth}${comparisonPeriod ? `_vs_${comparisonPeriod.start}` : ""}.csv`;
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -1347,13 +1504,73 @@ export default function Inte_commerce() {
   const handleMonthChange = (value: string) => {
     if (!/^\d{4}-\d{2}$/.test(value)) return;
     setSelectedMonth(value);
-    if (comparisonMonth === value) setComparisonMonth(null);
+    setSelectedWeek(null);
+    if (periodGranularity === "month" && comparisonMonth === value) {
+      setComparisonMonth(null);
+      setComparisonWeek(null);
+    }
+  };
+
+  const handleDayChange = (value: string) => {
+    if (!value || value < reportPeriod.limits.minimum || value > today) return;
+    setSelectedDay(value);
+    setSelectedMonth(value.slice(0, 7));
+  };
+
+  const handleComparisonDayChange = (value: string) => {
+    if (value && (value < dateLimits.minimum || value > today)) return;
+    setComparisonDay(value || null);
+  };
+
+  const handleComparisonMonthChange = (value: string) => {
+    setComparisonMonth(value || null);
+    setComparisonWeek(null);
+  };
+
+  const handleWeekOptionChange = (value: string) => {
+    const option = weekOptions.find((week) => `${week.month}|${week.value}` === value);
+    if (!option) return;
+    setSelectedMonth(option.month);
+    setSelectedWeek(option.value);
+  };
+
+  const handleComparisonWeekOptionChange = (value: string) => {
+    const option = weekOptions.find((week) => `${week.month}|${week.value}` === value);
+    if (!option) {
+      setComparisonMonth(null);
+      setComparisonWeek(null);
+      return;
+    }
+    setComparisonMonth(option.month);
+    setComparisonWeek(option.value);
+  };
+
+  const handleGranularityChange = (value: "day" | "week" | "month") => {
+    setPeriodGranularity(value);
+    if (value === "month" && comparisonMonth === selectedMonth) {
+      setComparisonMonth(null);
+      setComparisonWeek(null);
+    }
+    if (value === "day") {
+      const monthStart = `${selectedMonth}-01`;
+      const defaultDay = selectedMonth === today.slice(0, 7)
+        ? today
+        : monthStart < dateLimits.minimum ? dateLimits.minimum : monthStart;
+      setSelectedDay((current) =>
+        current && current.startsWith(`${selectedMonth}-`) ? current : defaultDay,
+      );
+    }
+    if (value === "week") setSelectedWeek(null);
   };
 
   const comparisonSectionTitle = viewMode === "safra" ? "Comparativo de Safra" : "Comparativo de Produção";
-  const comparisonSectionDescription = referenceDayLimit
-    ? `Dias 01 a ${String(referenceDayLimit).padStart(2, "0")} de ${selectedMonth} × mesmo intervalo de ${comparisonMonth}.`
-    : `Total de ${selectedMonth} × mês ${comparisonMonth}.`;
+  const comparisonSectionDescription = periodGranularity === "day"
+    ? `${currentPeriodLabel} × ${comparedPeriodLabel}`
+    : periodGranularity === "week"
+      ? `${currentPeriodLabel} × ${comparedPeriodLabel}`
+      : referenceDayLimit
+        ? `Dias 01 a ${String(referenceDayLimit).padStart(2, "0")} de ${selectedMonth} × mesmo intervalo de ${comparisonMonth}.`
+        : `Total de ${selectedMonth} × mês ${comparisonMonth}.`;
 
   const getCardLabel = (card: typeof STAT_CARDS[number]) => {
     if (card.key === "received" && viewMode === "producao") return "Leads Recebidos";
@@ -1385,33 +1602,145 @@ export default function Inte_commerce() {
         ))}
       </div>
 
+      <div
+        className="flex items-center rounded-lg border border-slate-200 bg-white overflow-hidden"
+        role="group"
+        aria-label="Intervalo de datas"
+      >
+        {([["day", "Dia"], ["week", "Semana"], ["month", "Mês"]] as const).map(([granularity, label]) => (
+          <button
+            key={granularity}
+            type="button"
+            aria-pressed={periodGranularity === granularity}
+            onClick={() => handleGranularityChange(granularity)}
+            className={cn(
+              "px-2.5 py-1.5 text-[11px] font-semibold transition-colors",
+              periodGranularity === granularity
+                ? "bg-blue-600 text-white"
+                : "bg-white text-slate-600 hover:bg-slate-50",
+            )}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+
       <div className="flex items-center gap-1">
-        <input
-          type="month"
-          min={reportPeriod.limits?.minimum.slice(0, 7)}
-          max={today.slice(0, 7)}
-          value={selectedMonth}
-          onChange={(event) => handleMonthChange(event.target.value)}
-          className="rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs font-normal text-slate-700"
-          title="Mês de referência"
-          aria-label="Mês de referência"
-        />
-        <span className="text-[10px] font-semibold text-slate-400 px-0.5">vs</span>
-        <input
-          type="month"
-          min={reportPeriod.limits?.minimum.slice(0, 7)}
-          max={today.slice(0, 7)}
-          value={comparisonMonth ?? ""}
-          onChange={(event) => setComparisonMonth(event.target.value || null)}
-          className="rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs font-normal text-slate-700"
-          title="Mês de comparação (opcional)"
-          aria-label="Mês de comparação (opcional)"
-          placeholder="Comparar"
-        />
-        {comparisonMonth && (
+        {periodGranularity === "day" && (
+          <>
+            <input
+              type="date"
+              min={dateLimits.minimum}
+              max={today}
+              value={selectedDay ?? ""}
+              onChange={(event) => handleDayChange(event.target.value)}
+              className="rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs font-normal text-slate-700"
+              title="Dia da safra"
+              aria-label="Dia da safra"
+            />
+            <span className="text-[10px] font-semibold text-slate-400 px-0.5">vs</span>
+            <input
+              type="date"
+              min={dateLimits.minimum}
+              max={today}
+              value={comparisonDay ?? ""}
+              onChange={(event) => handleComparisonDayChange(event.target.value)}
+              className="rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs font-normal text-slate-700"
+              title="Dia para comparação (opcional)"
+              aria-label="Dia para comparação (opcional)"
+            />
+            {comparisonDay && (
+              <button
+                type="button"
+                onClick={() => setComparisonDay(null)}
+                className="rounded-md px-1.5 py-1 text-[10px] font-semibold text-slate-500 hover:bg-slate-100"
+                title="Limpar dia de comparação"
+                aria-label="Limpar dia de comparação"
+              >
+                ×
+              </button>
+            )}
+          </>
+        )}
+        {periodGranularity === "week" && (
+          <>
+            <select
+              value={activeWeek ? `${selectedMonth}|${activeWeek.value}` : ""}
+              onChange={(event) => handleWeekOptionChange(event.target.value)}
+              className="w-[190px] max-w-[42vw] rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs font-normal text-slate-700"
+              title="Semana principal"
+              aria-label="Semana principal"
+            >
+              {weekOptionsByMonth.map(([month, weeks]) => (
+                <optgroup key={month} label={`Mês ${month.slice(5, 7)}/${month.slice(0, 4)}`}>
+                  {weeks.map((week) => (
+                    <option key={`${week.month}|${week.value}`} value={`${week.month}|${week.value}`}>
+                      {week.optionLabel}
+                    </option>
+                  ))}
+                </optgroup>
+              ))}
+            </select>
+            <span className="text-[10px] font-semibold text-slate-400 px-0.5">vs</span>
+            <select
+              value={comparisonMonth && comparisonWeek ? `${comparisonMonth}|${comparisonWeek}` : ""}
+              onChange={(event) => handleComparisonWeekOptionChange(event.target.value)}
+              className="w-[190px] max-w-[42vw] rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs font-normal text-slate-700"
+              title="Semana para comparação"
+              aria-label="Semana para comparação"
+            >
+              <option value="">Comparar com...</option>
+              {weekOptionsByMonth.map(([month, weeks]) => (
+                <optgroup key={month} label={`Mês ${month.slice(5, 7)}/${month.slice(0, 4)}`}>
+                  {weeks.map((week) => (
+                    <option key={`${week.month}|${week.value}`} value={`${week.month}|${week.value}`}>
+                      {week.optionLabel}
+                    </option>
+                  ))}
+                </optgroup>
+              ))}
+            </select>
+            {!availableWeeks.length && (
+              <span className="text-xs text-slate-500">Nenhuma semana disponível neste mês</span>
+            )}
+            {comparisonMonth && !comparisonWeeks.length && (
+              <span className="text-xs text-slate-500">Nenhuma semana disponível para comparar</span>
+            )}
+          </>
+        )}
+        {periodGranularity === "month" && (
+          <>
+            <input
+              type="month"
+              min={dateLimits.minimum.slice(0, 7)}
+              max={today.slice(0, 7)}
+              value={selectedMonth}
+              onChange={(event) => handleMonthChange(event.target.value)}
+              className="rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs font-normal text-slate-700"
+              title="Mês de referência"
+              aria-label="Mês de referência"
+            />
+            <span className="text-[10px] font-semibold text-slate-400 px-0.5">vs</span>
+            <input
+              type="month"
+              min={dateLimits.minimum.slice(0, 7)}
+              max={today.slice(0, 7)}
+              value={comparisonMonth ?? ""}
+              onChange={(event) => handleComparisonMonthChange(event.target.value)}
+              className="rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs font-normal text-slate-700"
+              title="Mês de comparação (opcional)"
+              aria-label="Mês de comparação (opcional)"
+              placeholder="Comparar"
+            />
+          </>
+        )}
+        {(periodGranularity === "month" || periodGranularity === "week") && comparisonMonth && (
           <button
             type="button"
-            onClick={() => setComparisonMonth(null)}
+            onClick={() => {
+              setComparisonMonth(null);
+              setComparisonWeek(null);
+            }}
             className="rounded-md px-1.5 py-1 text-[10px] font-semibold text-slate-500 hover:bg-slate-100"
             title="Limpar comparação"
             aria-label="Limpar comparação"
@@ -1473,10 +1802,8 @@ export default function Inte_commerce() {
                 <thead>
                   <tr>
                     <th>Indicador</th>
-                    <th className="text-right">
-                      Total {selectedMonth}{selectedMonth === today.slice(0, 7) ? " · até hoje" : ""}
-                    </th>
-                    <th className="text-right">Total {comparisonMonth}</th>
+                    <th className="text-right">{currentPeriodLabel}</th>
+                    <th className="text-right">{comparedPeriodLabel}</th>
                     <th className="text-right">Variação entre períodos</th>
                   </tr>
                 </thead>
@@ -1542,7 +1869,15 @@ export default function Inte_commerce() {
         {/* 1) VISÃO GERAL */}
         <div className="mb-6">
           <div className="flex items-center justify-between flex-wrap gap-2 mb-3">
-            <div><h2 className="text-lg font-bold text-[#0f172a]">Visão geral do funil</h2></div>
+            <div>
+              <h2 className="text-lg font-bold text-[#0f172a]">
+                Visão geral do funil
+                {periodGranularity === "day" && reportPeriod.start &&
+                  ` · ${viewMode === "safra" ? "Safra" : "Produção"} de ${dateBr(reportPeriod.start)}`}
+                {periodGranularity === "week" && activeWeek &&
+                  ` · ${viewMode === "safra" ? "Safra" : "Produção"} da semana ${activeWeek.label}`}
+              </h2>
+            </div>
           </div>
           <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-4 xl:gap-6">
             {STAT_CARDS.map((card) => (
