@@ -175,8 +175,9 @@ function extractHubSpotDealId(link) {
     const record = pathname.match(/^\/contacts\/(\d+)\/record\/0-3\/(\d+)\/?$/i);
     const contactsDeal = pathname.match(/^\/contacts\/(\d+)\/deal\/(\d+)\/?$/i);
     const legacy = pathname.match(/^\/(?:deal|deals)\/(\d+)\/(\d+)\/?$/i);
+    const goTo = pathname.match(/^\/go-to\/(\d+)\/0-3\/(\d+)\/?$/i);
     const standalone = pathname.match(/^\/record\/0-3\/(\d+)\/?$/i);
-    const match = record || contactsDeal || legacy;
+    const match = record || contactsDeal || legacy || goTo;
     const dealId = match?.[2] || standalone?.[1];
     const pathPortal = match?.[1] || contactsPortal;
     const queryPortals = [...url.searchParams.getAll('portalId'), ...url.searchParams.getAll('portalid')];
