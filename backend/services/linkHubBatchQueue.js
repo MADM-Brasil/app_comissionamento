@@ -546,16 +546,6 @@ async function handleLinkHubTicket(ticket, client) {
     throw error;
   }
 
-  if (!context.ownerId) {
-    const error = new Error(
-      `O card não possui proprietário no HubSpot (hubspot_owner_id vazio). ` +
-      `Atribua um proprietário antes de movimentar por Link Hub.`
-    );
-    error.retryable = false;
-    error.blocked = true;
-    throw error;
-  }
-
   const access = await validateHubSpotMovementAccess({
     requesterEmail: solicitanteEmail,
     destinationName,
@@ -563,7 +553,7 @@ async function handleLinkHubTicket(ticket, client) {
     destinationTeam,
     sourceTeam: sourceOwner?.nome_equipe || null,
     sourceUnitId: sourceOwner?.unidade_id ?? null,
-    enforceSourceTeam: true,
+    enforceSourceTeam: Boolean(context.ownerId),
     enforceDestinationSameTeam: false, // supervisor pode escolher outras equipes da mesma unidade
   });
   if (access.error) {
