@@ -9,7 +9,11 @@ import { fileURLToPath } from 'url';
 import { pool } from '../services/bd/db.js';
 import teamsNotificador from '../suporte/teams_notificacoes.js';
 import { broadcastNotification } from './notificacoes.js';
-import { HUBSPOT_PORTAL_ID_CONFIGURED, buscarClienteResumo } from '../services/hubspot.js';
+import {
+  HUBSPOT_PORTAL_ID_CONFIGURED,
+  buscarClienteResumo,
+  moveJuridicoSupportDeal,
+} from '../services/hubspot.js';
 import {
   accessControl,
   getActiveSupportUser,
@@ -248,6 +252,18 @@ router.use(asyncRoute(async (req, res, next) => {
 function requireNonJuridico(req, res, next) {
   if (req.supportIsJuridico) {
     return next(fail(403, 'Nível de acesso insuficiente para esta operação.'));
+  }
+  next();
+}
+
+function requireJuridicoMovementAccess(req, res, next) {
+  const isJuridicoCoordinator =
+    req.supportLevel === accessControl.LEVELS.JURIDICO &&
+    accessControl.normalize(req.supportActor?.cargo) === 'coordenador juridico';
+  const canAccess = isJuridicoCoordinator ||
+    req.supportLevel >= accessControl.LEVELS.ADMINISTRATIVO;
+  if (!canAccess) {
+    return next(fail(403, 'A movimentação jurídica está disponível para os níveis Jurídico, Administrativo e Super Admin.'));
   }
   next();
 }
@@ -740,6 +756,212 @@ router.post('/buscar-cliente/enviar-suporte', asyncRoute(async (req, res) => {
     success: true,
     id: result.id,
     message: 'Caso enviado para a esteira Suporte. Atribua um responsável para movimentá-lo.',
+  });
+}));
+
+// ---------------------- Movimentação jurídica dedicada ----------------------
+router.get('/movimentacao-juridico/historico', requireJuridicoMovementAccess, asyncRoute(async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  const { page, limit, offset } = pageParams(req.query);
+  const result = await pool.query(`
+    SELECT id_ticket, status, descricao, encaminhado_em,
+           metadados->>'deal_id' AS deal_id,
+           metadados->>'link_hub' AS link_hub,
+           metadados->>'status_movimentacao' AS status_movimentacao,
+           metadados->>'etapabloqueada' AS etapabloqueada,
+           metadados->>'mensagem' AS mensagem
+      FROM app_comissionamento.tickets_suporte
+     WHERE categoria = 'movimentacao Juridico'
+       AND tipo_ticket = 'MovimentacaoJuridico'
+       AND LOWER(TRIM(COALESCE(metadados->>'solicitante_email', ''))) = $1
+     ORDER BY encaminhado_em DESC NULLS LAST, id_ticket DESC
+     LIMIT $2 OFFSET $3`,
+  [req.supportActor.email, limit + 1, offset]);
+
+  const portalId = String(HUBSPOT_PORTAL_ID_CONFIGURED || '').trim();
+  const data = result.rows.slice(0, limit).map(row => {
+    const parsedLink = extractHubSpotDealId(row.link_hub);
+    return {
+      ticketId: row.id_ticket,
+      dealId: row.deal_id,
+      link: row.link_hub,
+      safeLink: parsedLink?.portalId === portalId ? parsedLink.link : null,
+      status: row.status_movimentacao || row.status,
+      ticketStatus: row.status,
+      etapabloqueada: row.etapabloqueada,
+      message: row.mensagem || row.descricao,
+      createdAt: row.encaminhado_em,
+    };
+  });
+
+  res.json({
+    success: true,
+    data,
+    pagination: { page, limit, hasMore: result.rows.length > limit },
+  });
+}));
+
+router.post('/movimentacao-juridico', requireJuridicoMovementAccess, asyncRoute(async (req, res) => {
+  const rawLinks = Array.isArray(req.body?.links) ? req.body.links : [req.body?.link];
+  if (rawLinks.length < 1 || rawLinks.length > 50) {
+    throw fail(400, 'Envie de 1 a 50 links HubSpot por solicitação.');
+  }
+
+  const portalId = String(HUBSPOT_PORTAL_ID_CONFIGURED || '').trim();
+  if (!/^\d+$/.test(portalId)) {
+    throw fail(503, 'A conta da integração HubSpot não está configurada corretamente.');
+  }
+
+  const uniqueCases = [];
+  const seenCases = new Set();
+  for (const rawLink of rawLinks) {
+    const link = text(rawLink, 'Link HubSpot', { required: true, max: 2048 });
+    const parsed = extractHubSpotDealId(link);
+    const belongsToAccount = parsed?.portalId === portalId;
+    const key = belongsToAccount ? `deal:${parsed.dealId}` : `link:${link}`;
+    if (seenCases.has(key)) continue;
+    seenCases.add(key);
+    uniqueCases.push({
+      link,
+      dealId: belongsToAccount ? parsed.dealId : null,
+      validationError: belongsToAccount
+        ? null
+        : 'Informe um link válido de card da conta HubSpot configurada.',
+    });
+  }
+
+  const actor = req.supportActor;
+  const tickets = await transaction(async client => {
+    const created = [];
+    for (const item of uniqueCases) {
+      const metadata = {
+        assunto: 'Movimentacao Juridico',
+        solicitante_email: actor.email,
+        solicitante_nome: actor.nome || actor.email,
+        origem_colaborador: actor.nome || '',
+        origem_equipe: actor.nome_equipe || '',
+        link_hub: item.link,
+        deal_id: item.dealId,
+        status_movimentacao: 'processando',
+      };
+      const result = await client.query(`
+        INSERT INTO app_comissionamento.tickets_suporte
+        (solicitante_usuario_id, categoria, tipo_ticket, prioridade, status, titulo, descricao,
+         origem_ticket, encaminhado_em, atualizado_em, metadados)
+        VALUES ($1, 'movimentacao Juridico', 'MovimentacaoJuridico', 'NORMAL', 'Aberto', $2, $3,
+                'suporte comissionamento', NOW(), NOW(), $4)
+        RETURNING id_ticket`,
+      [
+        PLACEHOLDER_UUID,
+        `Movimentação Jurídico${item.dealId ? ` — Deal ${item.dealId}` : ''}`,
+        `Solicitação de movimentação jurídica por ${actor.nome || actor.email}`,
+        JSON.stringify(metadata),
+      ]);
+      created.push({ ...item, ticketId: result.rows[0].id_ticket, metadata });
+    }
+    return created;
+  });
+
+  const results = [];
+  for (const item of tickets) {
+    const saveOutcome = async (status, message, metadata) => {
+      await pool.query(`
+        UPDATE app_comissionamento.tickets_suporte
+           SET status = $2,
+               descricao = $3,
+               metadados = COALESCE(metadados, '{}'::jsonb) || $4::jsonb,
+               atualizado_em = NOW(),
+               concluido_em = NOW()
+         WHERE id_ticket = $1`,
+      [item.ticketId, status, message, JSON.stringify(metadata)]);
+    };
+
+    if (item.validationError) {
+      await saveOutcome('Bloqueado', item.validationError, {
+        status_movimentacao: 'bloqueado',
+        mensagem: item.validationError,
+      });
+      results.push({
+        ticketId: item.ticketId,
+        link: item.link,
+        success: false,
+        status: 'bloqueado',
+        etapabloqueada: null,
+        message: item.validationError,
+      });
+      continue;
+    }
+
+    try {
+      const movement = await moveJuridicoSupportDeal(item.dealId);
+      if (movement.blocked) {
+        const message = `Movimentação bloqueada: a etapa "${movement.etapabloqueada}" não está liberada para movimentação.`;
+        await saveOutcome('Bloqueado', message, {
+          status_movimentacao: movement.status,
+          etapabloqueada: movement.etapabloqueada,
+          pipeline: movement.pipeline,
+          mensagem: message,
+        });
+        results.push({
+          ticketId: item.ticketId,
+          dealId: item.dealId,
+          link: item.link,
+          success: false,
+          status: movement.status,
+          etapabloqueada: movement.etapabloqueada,
+          message,
+        });
+        continue;
+      }
+
+      const message = `Card movido de "${movement.previousStage}" para "${movement.stage}" no pipeline "${movement.pipeline}".`;
+      await saveOutcome('Concluído', message, {
+        status_movimentacao: 'movimentado',
+        etapa_anterior: movement.previousStage,
+        pipeline_anterior: movement.previousPipeline,
+        etapa: movement.stage,
+        pipeline: movement.pipeline,
+        mensagem: message,
+      });
+      results.push({
+        ticketId: item.ticketId,
+        dealId: item.dealId,
+        link: item.link,
+        success: true,
+        status: 'movimentado',
+        etapaAnterior: movement.previousStage,
+        etapa: movement.stage,
+        message,
+      });
+    } catch (error) {
+      const message = error?.message || 'Falha ao movimentar o card.';
+      console.error(`[suporte/movimentacao-juridico] Falha no ticket ${item.ticketId}:`, error);
+      await saveOutcome('Erro', message, {
+        status_movimentacao: 'erro',
+        mensagem: message,
+      });
+      results.push({
+        ticketId: item.ticketId,
+        dealId: item.dealId,
+        link: item.link,
+        success: false,
+        status: 'erro',
+        message,
+      });
+    }
+  }
+
+  const moved = results.filter(item => item.success).length;
+  const blocked = results.filter(item => item.status === 'bloqueado').length;
+  const errors = results.filter(item => item.status === 'erro').length;
+  res.json({
+    success: true,
+    total: results.length,
+    movimentados: moved,
+    bloqueados: blocked,
+    erros: errors,
+    data: results,
+    message: `${moved} movimentado(s), ${blocked} bloqueado(s) e ${errors} com erro.`,
   });
 }));
 
