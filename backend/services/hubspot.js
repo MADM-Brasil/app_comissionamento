@@ -1027,6 +1027,91 @@ export async function getDealMovementContext(dealId, portalId) {
   };
 }
 
+export async function moveJuridicoSupportDeal(dealId) {
+  id(dealId, 'Card');
+  await accountReady();
+
+  return withLocks([`deal:${dealId}`], async () => {
+    let currentDeal = mapDeal(await getDeal(dealId));
+    let currentNames = await resolveDealNames(currentDeal.pipeline, currentDeal.stage);
+    const isAllowedStage = (deal, names) => {
+      const stage = normalizeStageName(names.stageNome || deal.stage);
+      return (String(deal.pipeline) === PIPELINE_CLOSER_ID &&
+          ['pendencia', 'desqualificado'].includes(stage)) ||
+        (String(deal.pipeline) === PIPELINE_JURIDICO_AUDITORIA_ID &&
+          stage === 'analise de prontuario');
+    };
+
+    if (!isAllowedStage(currentDeal, currentNames)) {
+      return {
+        blocked: true,
+        status: 'bloqueado',
+        etapabloqueada: currentNames.stageNome || String(currentDeal.stage || 'desconhecida'),
+        pipeline: currentNames.pipelineNome || String(currentDeal.pipeline || 'desconhecido'),
+      };
+    }
+
+    const pipeline = await request(
+      `/crm/v3/pipelines/deals/${id(PIPELINE_JURIDICO_AUDITORIA_ID)}`,
+    );
+    const targetStages = (pipeline.stages || []).filter(stage =>
+      !stage.archived && normalizeStageName(stage.label) === 'analise documental'
+    );
+    if (targetStages.length !== 1) {
+      throw hubError(
+        targetStages.length
+          ? 'Há mais de uma etapa "Análise documental" no pipeline jurídico.'
+          : 'Etapa "Análise documental" não encontrada no pipeline jurídico.',
+        { code: 'JURIDICO_DESTINATION_STAGE_INVALID' },
+      );
+    }
+
+    const latestDeal = mapDeal(await getDeal(dealId));
+    if (String(latestDeal.pipeline) !== String(currentDeal.pipeline) ||
+        String(latestDeal.stage) !== String(currentDeal.stage)) {
+      const latestNames = await resolveDealNames(latestDeal.pipeline, latestDeal.stage);
+      if (!isAllowedStage(latestDeal, latestNames)) {
+        return {
+          blocked: true,
+          status: 'bloqueado',
+          etapabloqueada: latestNames.stageNome || String(latestDeal.stage || 'desconhecida'),
+          pipeline: latestNames.pipelineNome || String(latestDeal.pipeline || 'desconhecido'),
+        };
+      }
+      currentDeal = latestDeal;
+      currentNames = latestNames;
+    }
+
+    await request(`/crm/v3/objects/deals/${id(dealId)}`, {
+      method: 'PATCH',
+      body: {
+        properties: {
+          pipeline: PIPELINE_JURIDICO_AUDITORIA_ID,
+          dealstage: String(targetStages[0].id),
+        },
+      },
+    });
+
+    const updatedDeal = mapDeal(await getDeal(dealId));
+    if (String(updatedDeal.pipeline) !== PIPELINE_JURIDICO_AUDITORIA_ID ||
+        String(updatedDeal.stage) !== String(targetStages[0].id)) {
+      throw hubError('A etapa final do card não foi confirmada no HubSpot.', {
+        code: 'JURIDICO_MOVEMENT_CONFIRMATION_FAILED',
+      });
+    }
+
+    const updatedNames = await resolveDealNames(updatedDeal.pipeline, updatedDeal.stage);
+    return {
+      blocked: false,
+      dealId: String(dealId),
+      previousStage: currentNames.stageNome || String(currentDeal.stage),
+      previousPipeline: currentNames.pipelineNome || String(currentDeal.pipeline),
+      stage: updatedNames.stageNome || String(updatedDeal.stage),
+      pipeline: updatedNames.pipelineNome || String(updatedDeal.pipeline),
+    };
+  });
+}
+
 function assertContext(expected, actual) {
   if (!expected || ['ownerId','pipeline','stage'].some(k => !Object.prototype.hasOwnProperty.call(expected, k))) throw hubError('Contexto validado de origem é obrigatório.', { blocked: true, code: 'EXPECTED_CONTEXT_REQUIRED' });
   if ((expected.dealId !== undefined && String(expected.dealId) !== actual.dealId) ||
@@ -1057,9 +1142,18 @@ async function reassignWithContext(dealId, ownerId, portalId, expectedCurrentCon
         ? reactivationStageForPipeline(context.pipeline)
         : null;
       const reativarDesqualificado = Boolean(reactivationStage);
-      const expectedPipeline = context.pipeline;
-      const expectedStage = reativarDesqualificado ? reactivationStage : context.stage;
-      if (reativarDesqualificado) await validateStage(expectedPipeline, expectedStage);
+      const movedFromBaseLeads =
+        linkHub && String(context.pipeline) === PIPELINE_BASE_LEADS_ID;
+      const assignmentDestination = movedFromBaseLeads ? movementDestination(produto) : null;
+      const expectedPipeline = assignmentDestination
+        ? String(assignmentDestination.pipeline)
+        : context.pipeline;
+      const expectedStage = assignmentDestination
+        ? String(assignmentDestination.stage)
+        : reativarDesqualificado ? reactivationStage : context.stage;
+      if (movedFromBaseLeads || reativarDesqualificado) {
+        await validateStage(expectedPipeline, expectedStage);
+      }
 
       if (!linkHub) {
         const latest = await associationIds('deals', dealId, 'contacts');
@@ -1069,12 +1163,17 @@ async function reassignWithContext(dealId, ownerId, portalId, expectedCurrentCon
       let dealWriteAttempted = false, dealUpdated = false;
       try {
         dealWriteAttempted = true;
+        const dealProperties = { hubspot_owner_id: String(ownerId) };
+        if (movedFromBaseLeads) {
+          dealProperties.pipeline = expectedPipeline;
+          dealProperties.dealstage = expectedStage;
+          dealProperties.motivo_da_perda = '';
+        } else if (reativarDesqualificado) {
+          dealProperties.dealstage = expectedStage;
+          dealProperties.motivo_da_perda = '';
+        }
         await request(`/crm/v3/objects/deals/${dealId}`, { method: 'PATCH', body: { properties: {
-          hubspot_owner_id: String(ownerId),
-          ...(reativarDesqualificado ? {
-            dealstage: expectedStage,
-            motivo_da_perda: '',
-          } : {}),
+          ...dealProperties,
         } } });
         dealUpdated = true; attemptedContactIds.push(contactId);
         await updateContactOwner(contactId, ownerId);
@@ -1119,9 +1218,9 @@ async function reassignWithContext(dealId, ownerId, portalId, expectedCurrentCon
           contactIds,
           lastUpdatedAt: finalContext.lastModifiedDate,
           ...(linkHub ? {
-            movedFromBaseLeads: false,
+            movedFromBaseLeads,
             reactivatedFromDisqualified: reativarDesqualificado,
-            ownerOnly: !reativarDesqualificado,
+            ownerOnly: !movedFromBaseLeads && !reativarDesqualificado,
             produto: produto || null,
           } : {}),
         };

@@ -80,7 +80,6 @@ interface UIConfig extends FullPermissions {
 // ─────────────────────────────────────────────────────────────
 const CARGO_LEVELS: Record<string, Level> = {
   // ── Jurídico ──────────────────────────────────────────────
-  // Acesso APENAS à página /suporte → aba "Busca Cliente".
   'analista juridico':       LEVELS.JURIDICO,
   'analista':                LEVELS.JURIDICO,
   'coordenador juridico':    LEVELS.JURIDICO,
@@ -171,11 +170,11 @@ const PERMISSIONS: Record<Level, FullPermissions> = {
     canAccessReports: false, canAccessConfiguration: false, canViewTeam: false,
     canEditConfiguration: false, canEditBonus: false, canGenerateNextMonth: false,
     canExportData: false, filterLocked: true, lockedTeam: true, lockedCollaborator: true,
-    description: 'Acesso à Busca Cliente e Reportar do Suporte',
+    description: 'Acesso à Busca Cliente, Movimentação Jurídica e Reportar do Suporte',
 
     canAccessSuporte: true,
     canAccessSuporteBuscaCliente: true,
-    canAccessSuporteMovimentar: false,
+    canAccessSuporteMovimentar: true,
     canAccessSuporteReportar: true,
     canAccessSuporteSalesOps: false,
   },

@@ -129,11 +129,11 @@ class AccessControl {
         canEditConfiguration: false, canEditBonus: false, canGenerateNextMonth: false,
         canExportData: false, filterLocked: true, lockedTeam: true,
         lockedCollaborator: true,
-        description: 'Acesso à Busca Cliente e Reportar do Suporte',
+        description: 'Acesso à Busca Cliente, Movimentação Jurídica e Reportar do Suporte',
 
         canAccessSuporte: true,
         canAccessSuporteBuscaCliente: true,
-        canAccessSuporteMovimentar: false,
+        canAccessSuporteMovimentar: true,
         canAccessSuporteReportar: true,
         canAccessSuporteSalesOps: false,
       },
@@ -409,7 +409,8 @@ class AccessControl {
   }
 
   canAccessSuporteMovimentar(cargo, status) {
-    return this.getAccessLevel(cargo, status) >= this.LEVELS.SUPERVISAO;
+    const level = this.getAccessLevel(cargo, status);
+    return level >= this.LEVELS.SUPERVISAO || level === this.LEVELS.JURIDICO;
   }
 
   canAccessSuporteReportar(cargo, status) {

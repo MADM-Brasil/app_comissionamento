@@ -162,6 +162,18 @@ interface TicketMovimentacao {
   unidade_id?: number | null;
 }
 
+interface JuridicoMovementHistoryItem {
+  ticketId: number | string;
+  dealId: string | null;
+  link: string | null;
+  safeLink: string | null;
+  status: string;
+  ticketStatus: string;
+  etapabloqueada: string | null;
+  message: string;
+  createdAt: string;
+}
+
 interface TicketSuporte {
   id_ticket_suporte: number;
   assunto: string;
@@ -285,6 +297,15 @@ function getSupportAccessLevel(user?: any): number {
   return level === LEVELS.NONE && normalize(user.cargo || "").startsWith("supervisor")
     ? LEVELS.SUPERVISAO
     : level;
+}
+
+function isJuridicoCoordinator(user?: any): boolean {
+  const cargo = String(user?.cargo || "")
+    .trim()
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "");
+  return cargo === "coordenador juridico";
 }
 
 const isWithinDateRange = (dateISO: string, startDate?: string, endDate?: string): boolean => {
@@ -511,6 +532,7 @@ export default function Suporte() {
 
   const isJuridico = accessLevel === LEVELS.JURIDICO;
   const isAdmin = accessLevel >= LEVELS.ADMINISTRATIVO;
+  const canAccessJuridicoMovement = isAdmin || (isJuridico && isJuridicoCoordinator(accessUser));
   const isCoordenador = accessLevel === LEVELS.COORDENADOR;
   const isAssessorPlus = accessLevel === LEVELS.ASSESSOR_PLUS;
 
@@ -528,8 +550,11 @@ export default function Suporte() {
   const canAccessPage = accessLevel >= LEVELS.SUPERVISAO || isJuridico;
 
   useEffect(() => {
-    if (isJuridico && activeTab !== "busca" && activeTab !== "reportar") setActiveTab("busca");
-  }, [isJuridico, activeTab]);
+    const juridicoTabs = isJuridico
+      ? ["busca", "reportar", ...(canAccessJuridicoMovement ? ["movimentacao"] : [])]
+      : ["busca", "reportar"];
+    if (isJuridico && !juridicoTabs.includes(activeTab)) setActiveTab("busca");
+  }, [isJuridico, canAccessJuridicoMovement, activeTab]);
 
   if (!canAccessPage) return <Redirect to="/" />;
 
@@ -541,7 +566,12 @@ export default function Suporte() {
   if (canSeeCoordenadorTab) tabs.push({ id: "coordenador", label: "Visão Coordenador", icon: AlertTriangle });
   if (isAdmin) tabs.push({ id: "salesops", label: "Visão SalesOps", icon: ChartNoAxesCombined });
 
-  const visibleTabs = isJuridico ? tabs.filter((t) => t.id === "busca" || t.id === "reportar") : tabs;
+  const visibleTabs = isJuridico
+    ? tabs.filter((t) =>
+        t.id === "busca" || t.id === "reportar" ||
+        (canAccessJuridicoMovement && t.id === "movimentacao"),
+      )
+    : tabs;
 
   return (
     <DashboardLayout title="Suporte Operacional" subtitle="Movimentação de leads e reporte de problemas">
@@ -563,7 +593,12 @@ export default function Suporte() {
         </div>
       </div>
 
-      {activeTab === "movimentacao" && !isJuridico && <MovimentacaoTab />}
+      {activeTab === "movimentacao" && (!isJuridico || canAccessJuridicoMovement) && (
+        <MovimentarTab
+          canAccessJuridicoMovement={canAccessJuridicoMovement}
+          isJuridico={isJuridico}
+        />
+      )}
       {activeTab === "busca" && <BuscaClienteTab />}
       {activeTab === "reportar" && <ReportarTab />}
       {activeTab === "coordenador" && canSeeCoordenadorTab && !isJuridico && (
@@ -571,6 +606,364 @@ export default function Suporte() {
       )}
       {activeTab === "salesops" && isAdmin && !isJuridico && <SalesOpsTab />}
     </DashboardLayout>
+  );
+}
+
+function MovimentarTab({
+  canAccessJuridicoMovement,
+  isJuridico,
+}: {
+  canAccessJuridicoMovement: boolean;
+  isJuridico: boolean;
+}) {
+  const [mode, setMode] = useState<"normal" | "juridico">(isJuridico ? "juridico" : "normal");
+  const showJuridicoMovement =
+    canAccessJuridicoMovement && (isJuridico || mode === "juridico");
+
+  return (
+    <div className="space-y-5">
+      {canAccessJuridicoMovement && !isJuridico && (
+        <div className="flex flex-wrap gap-2 border-b border-[#e2e8f0] pb-3">
+          <button
+            type="button"
+            aria-pressed={mode === "normal"}
+            onClick={() => setMode("normal")}
+            className={cn("filter-pill", mode === "normal" && "active")}
+          >
+            Movimentar
+          </button>
+          <button
+            type="button"
+            aria-pressed={mode === "juridico"}
+            onClick={() => setMode("juridico")}
+            className={cn("filter-pill", mode === "juridico" && "active")}
+          >
+            Movimentação Jurídica
+          </button>
+        </div>
+      )}
+      {showJuridicoMovement ? <MovimentacaoJuridicoTab /> : <MovimentacaoTab />}
+    </div>
+  );
+}
+
+function MovimentacaoJuridicoTab() {
+  const [link, setLink] = useState("");
+  const [loading, setLoading] = useState(false);
+  const [results, setResults] = useState<Array<{
+    ticketId: number | string;
+    dealId?: string;
+    link: string;
+    success: boolean;
+    status: "movimentado" | "bloqueado" | "erro";
+    etapabloqueada?: string | null;
+    message: string;
+  }>>([]);
+  const [history, setHistory] = useState<JuridicoMovementHistoryItem[]>([]);
+  const [historyLoading, setHistoryLoading] = useState(true);
+  const [historyError, setHistoryError] = useState<string | null>(null);
+  const [historyPage, setHistoryPage] = useState(1);
+  const [historyHasMore, setHistoryHasMore] = useState(false);
+  const [feedback, setFeedback] = useState<{
+    type: "success" | "blocked" | "error";
+    message: string;
+  } | null>(null);
+
+  const loadHistory = useCallback(async (page = 1, append = false) => {
+    setHistoryLoading(true);
+    setHistoryError(null);
+    try {
+      const params = new URLSearchParams({ page: String(page), limit: "50" });
+      const response = await fetch(
+        `${API_BASE}/suporte/movimentacao-juridico/historico?${params.toString()}`,
+        { credentials: "include", cache: "no-store" },
+      );
+      const data = await safeJson(response);
+      if (!response.ok || !data.success) {
+        throw new Error(data.error || `Erro HTTP ${response.status}`);
+      }
+
+      const items = Array.isArray(data.data) ? data.data : [];
+      setHistory((current) => append ? [...current, ...items] : items);
+      setHistoryPage(page);
+      setHistoryHasMore(Boolean(data.pagination?.hasMore));
+    } catch (error: any) {
+      setHistoryError(error?.message || "Falha ao carregar o histórico jurídico.");
+      if (!append) setHistory([]);
+    } finally {
+      setHistoryLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadHistory();
+  }, [loadHistory]);
+
+  const submitMovement = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (loading) return;
+    const links = link.split(/\r?\n/).map((value) => value.trim()).filter(Boolean);
+    if (links.length === 0) {
+      setFeedback({ type: "error", message: "Cole ao menos um link HubSpot." });
+      return;
+    }
+    if (links.length > 50) {
+      setFeedback({ type: "error", message: "O limite é de 50 links por solicitação." });
+      return;
+    }
+    if (links.some((value) => value.length > 2048)) {
+      setFeedback({ type: "error", message: "Cada link pode ter no máximo 2.048 caracteres." });
+      return;
+    }
+
+    setLoading(true);
+    setFeedback(null);
+    setResults([]);
+
+    try {
+      const response = await fetch(`${API_BASE}/suporte/movimentacao-juridico`, {
+        method: "POST",
+        headers: getCsrfHeaders(),
+        credentials: "include",
+        body: JSON.stringify({ links }),
+      });
+      const data = await safeJson(response);
+      if (!response.ok || !data.success) {
+        throw new Error(data.error || data.message || `Erro HTTP ${response.status}`);
+      }
+
+      const movementResults = Array.isArray(data.data) ? data.data : [];
+      setResults(movementResults);
+      const hasErrors = movementResults.some((item: any) => item.status === "erro");
+      const hasBlocked = movementResults.some((item: any) => item.status === "bloqueado");
+      setFeedback({
+        type: hasErrors ? "error" : hasBlocked ? "blocked" : "success",
+        message: data.message || "Solicitação processada.",
+      });
+      setLink("");
+      await loadHistory();
+    } catch (error: any) {
+      setFeedback({ type: "error", message: error?.message || "Falha ao movimentar o card." });
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <div className="space-y-6 animate-fade-in-up">
+      <div className="card p-5">
+        <h2 className="mb-4 text-lg font-bold text-[#0f172a]">Movimentação de Leads</h2>
+
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div className="flex items-start gap-3 rounded-lg border-2 border-[#2F6FED] bg-blue-50 p-4">
+            <ArrowRightLeft className="mt-0.5 h-5 w-5 shrink-0 text-[#2F6FED]" />
+            <div>
+              <div className="text-sm font-semibold text-[#0f172a]">Movimentação Jurídica</div>
+              <div className="mt-0.5 text-xs text-[#64748b]">
+                Mova um card existente pelo link da HubSpot.
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <p className="mt-3 text-xs text-[#64748b]">
+          Cards permitidos serão encaminhados para Análise documental no pipeline Jurídico Auditoria de Ganho.
+        </p>
+
+        <form className="mt-4 space-y-4" onSubmit={submitMovement}>
+          <div>
+            <label
+              htmlFor="juridico-deal-link"
+              className="mb-1 block text-sm font-medium text-[#0f172a]"
+            >
+              Links HubSpot * (um por linha)
+            </label>
+            <textarea
+              id="juridico-deal-link"
+              required
+              rows={4}
+              maxLength={50 * 2048}
+              value={link}
+              onChange={(event) => setLink(event.target.value)}
+              placeholder={"Cole um link HubSpot por linha (máx. 50)\nhttps://app.hubspot.com/contacts/..."}
+              className="w-full resize-y rounded-lg border border-[#e2e8f0] px-3 py-2"
+              disabled={loading}
+            />
+            <p className="mt-2 rounded-md bg-blue-50 px-3 py-2 text-xs text-blue-800" role="note">
+              São aceitos até 50 cards nas etapas Pendência ou Desqualificado do Closer e Análise de prontuário do pipeline Jurídico Auditoria de Ganho.
+            </p>
+          </div>
+
+          {feedback && (
+            <div
+              className={cn(
+                "rounded-lg p-3 text-sm",
+                feedback.type === "success" && "bg-green-50 text-green-700",
+                feedback.type === "blocked" && "bg-amber-50 text-amber-900",
+                feedback.type === "error" && "bg-red-50 text-red-700",
+              )}
+              role="status"
+              aria-live="polite"
+            >
+              <p>{feedback.message}</p>
+            </div>
+          )}
+
+          {results.length > 0 && (
+            <ul className="space-y-2" aria-label="Resultado das movimentações jurídicas">
+              {results.map((result) => (
+                <li
+                  key={result.ticketId}
+                  className={cn(
+                    "rounded-lg border p-3 text-sm",
+                    result.status === "movimentado" && "border-green-200 bg-green-50",
+                    result.status === "bloqueado" && "border-amber-200 bg-amber-50",
+                    result.status === "erro" && "border-red-200 bg-red-50",
+                  )}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-semibold text-[#0f172a]">
+                      Ticket #{result.ticketId}{result.dealId ? ` · Deal ${result.dealId}` : ""}
+                    </span>
+                    <span className="text-xs font-semibold uppercase text-[#475569]">{result.status}</span>
+                  </div>
+                  <p className="mt-1 break-all text-xs text-[#64748b]">{result.link}</p>
+                  <p className="mt-1 text-[#334155]">{result.message}</p>
+                  {result.status === "bloqueado" && (
+                    <p className="mt-1 font-medium text-amber-900">
+                      Etapa bloqueada: {result.etapabloqueada || "não identificada"}
+                    </p>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
+
+          <div className="flex justify-end">
+            <button
+              type="submit"
+              disabled={loading || !link.trim()}
+              className="flex items-center gap-2 rounded-lg bg-[#2F6FED] px-6 py-2 font-semibold text-white transition-colors hover:bg-[#2F6FED]/90 disabled:opacity-50"
+            >
+              {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
+              {loading ? "Enviando..." : "Registrar Movimentação"}
+            </button>
+          </div>
+        </form>
+      </div>
+
+      <div className="card p-5">
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-lg font-bold text-[#0f172a]">Histórico</h2>
+          <button
+            type="button"
+            onClick={() => void loadHistory()}
+            disabled={historyLoading}
+            className="flex items-center gap-1 rounded bg-[#f1f5f9] px-3 py-1 text-sm hover:bg-[#e2e8f0] disabled:opacity-50"
+            title="Atualizar histórico"
+          >
+            <RefreshCw className={cn("h-3 w-3", historyLoading && "animate-spin")} />
+            Atualizar
+          </button>
+        </div>
+
+        {historyError && (
+          <div className="mb-3 rounded-lg bg-red-50 p-3 text-sm text-red-700" role="alert">
+            {historyError}
+          </div>
+        )}
+
+        {historyLoading && history.length === 0 ? (
+          <div className="flex justify-center py-8">
+            <Loader2 className="h-6 w-6 animate-spin text-[#2F6FED]" />
+          </div>
+        ) : history.length === 0 ? (
+          <p className="py-8 text-center text-sm text-[#64748b]">
+            Nenhuma movimentação jurídica registrada.
+          </p>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[700px] text-left text-sm">
+              <thead>
+                <tr className="border-b border-[#e2e8f0] text-xs uppercase text-[#64748b]">
+                  <th className="px-3 py-2 font-semibold">Data</th>
+                  <th className="px-3 py-2 font-semibold">Card HubSpot</th>
+                  <th className="px-3 py-2 font-semibold">Status</th>
+                  <th className="px-3 py-2 font-semibold">Resultado</th>
+                </tr>
+              </thead>
+              <tbody>
+                {history.map((item) => {
+                  const isBlocked = item.status === "bloqueado";
+                  const isError = item.status === "erro";
+                  const statusLabel = item.status === "movimentado"
+                    ? "Movimentado"
+                    : item.status === "processando"
+                      ? "Processando"
+                      : item.ticketStatus || item.status;
+                  return (
+                    <tr key={item.ticketId} className="border-b border-[#f1f5f9] align-top">
+                      <td className="whitespace-nowrap px-3 py-3 text-[#475569]">
+                        {item.createdAt
+                          ? new Date(item.createdAt).toLocaleString("pt-BR")
+                          : "—"}
+                      </td>
+                      <td className="px-3 py-3">
+                        {item.safeLink ? (
+                          <a
+                            href={item.safeLink}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="text-[#2F6FED] underline"
+                          >
+                            {item.dealId ? `Abrir card #${item.dealId}` : "Abrir card"}
+                          </a>
+                        ) : (
+                          <span className="break-all text-[#64748b]">{item.link || "Link indisponível"}</span>
+                        )}
+                        <div className="mt-1 text-xs text-[#94a3b8]">Ticket #{item.ticketId}</div>
+                      </td>
+                      <td className="px-3 py-3">
+                        <span className={cn(
+                          "inline-flex rounded-full px-2 py-1 text-xs font-semibold",
+                          isBlocked && "bg-amber-100 text-amber-800",
+                          isError && "bg-red-100 text-red-700",
+                          !isBlocked && !isError && item.status !== "processando" && "bg-green-100 text-green-700",
+                          item.status === "processando" && "bg-blue-100 text-blue-700",
+                        )}>
+                          {statusLabel}
+                        </span>
+                      </td>
+                      <td className="max-w-md px-3 py-3 text-[#475569]">
+                        {item.message || "—"}
+                        {isBlocked && item.etapabloqueada && (
+                          <div className="mt-1 text-xs font-medium text-amber-800">
+                            Etapa bloqueada: {item.etapabloqueada}
+                          </div>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+
+        {historyHasMore && (
+          <div className="mt-4 flex justify-center">
+            <button
+              type="button"
+              onClick={() => void loadHistory(historyPage + 1, true)}
+              disabled={historyLoading}
+              className="rounded-lg bg-[#f1f5f9] px-4 py-2 text-sm font-medium text-[#334155] hover:bg-[#e2e8f0] disabled:opacity-50"
+            >
+              {historyLoading ? "Carregando..." : "Carregar mais"}
+            </button>
+          </div>
+        )}
+      </div>
+    </div>
   );
 }
 
