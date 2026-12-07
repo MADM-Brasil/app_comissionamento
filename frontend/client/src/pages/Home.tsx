@@ -1125,7 +1125,7 @@ export default function Home() {
     { label: "Estimativa do Mês", value: userCommission, target: comissaoTarget, unit: "R$", icon: DollarSign, color: "#2F6FED", simple: true },
     { label: "Leads Recebidos", value: totalLeads, target: 0, unit: "", icon: Users, color: "#3B82F6", simple: true },
     { label: "Ganhos", value: effectiveTotals.ganhos, target: totalTargetGanhos, unit: "", icon: FileCheck, color: "#16A34A", simple: false },
-    { label: "Protocolados",value: effectiveTotals.ganhos, target: totalTargetGanhos, unit: "", icon: BarChart2, color: "#8B5CF6", simple: false },
+    { label: "Protocolados", value: totals.protocolados, target: totalTargetGanhos, unit: "", icon: BarChart2, color: "#8B5CF6", simple: false },
     { label: "Taxa de Conversão", value: conversaoPercentual, target: 100, unit: "%", icon: TrendingUp, color: "#EA8C1D", simple: false },
   ].filter(card => !(hideMonthlyEstimate && card.label === "Estimativa do Mês"));
 
