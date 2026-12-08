@@ -64,6 +64,7 @@ export default function DashboardLayout({
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [expandedGroup, setExpandedGroup] = useState<string | null>(null);
   const [manualCloseChild, setManualCloseChild] = useState(false);
+  const notificationAudioContextRef = useRef<AudioContext | null>(null);
 
   // Popout de notificações
   const [showNotifications, setShowNotifications] = useState(false);
@@ -149,6 +150,46 @@ export default function DashboardLayout({
     }).length;
   }, [notifications]);
 
+  useEffect(() => {
+    const unlockNotificationAudio = () => {
+      if (!notificationAudioContextRef.current) {
+        notificationAudioContextRef.current = new AudioContext();
+      }
+      if (notificationAudioContextRef.current.state === "suspended") {
+        void notificationAudioContextRef.current.resume();
+      }
+    };
+
+    window.addEventListener("pointerdown", unlockNotificationAudio);
+    window.addEventListener("keydown", unlockNotificationAudio);
+    return () => {
+      window.removeEventListener("pointerdown", unlockNotificationAudio);
+      window.removeEventListener("keydown", unlockNotificationAudio);
+    };
+  }, []);
+
+  const playNotificationTone = () => {
+    const context = notificationAudioContextRef.current;
+    if (!context || context.state !== "running") return;
+
+    const now = context.currentTime;
+    [880, 1108.73].forEach((frequency, index) => {
+      const oscillator = context.createOscillator();
+      const gain = context.createGain();
+      const start = now + index * 0.16;
+
+      oscillator.type = "sine";
+      oscillator.frequency.value = frequency;
+      gain.gain.setValueAtTime(0.0001, start);
+      gain.gain.exponentialRampToValueAtTime(0.18, start + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, start + 0.14);
+      oscillator.connect(gain);
+      gain.connect(context.destination);
+      oscillator.start(start);
+      oscillator.stop(start + 0.15);
+    });
+  };
+
   // ================== SSE – NOTIFICAÇÕES EM TEMPO REAL ==================
   useEffect(() => {
     if (!currentUser) return;
@@ -183,6 +224,15 @@ export default function DashboardLayout({
               : new Date().toLocaleString("pt-BR"),
             read: false,
           });
+
+          const title = String(data.titulo || "").toLowerCase();
+          const isSupportUpdate =
+            title.includes("atualização da solicitação") ||
+            title.includes("solicitação concluída") ||
+            title.includes("chamado concluído");
+          if (isSupportUpdate) {
+            playNotificationTone();
+          }
         } catch (err) {
           console.error("Erro ao processar notificação SSE:", err);
         }

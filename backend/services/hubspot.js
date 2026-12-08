@@ -29,6 +29,8 @@ const STAGE_ENTRADA_ID                = settingNumeric('HUBSPOT_STAGE_ENTRADA_ID
 const PIPELINE_QUINQUENIO_ID = settingNumeric(
   'HUBSPOT_PIPELINE_QUINQUENIO_ID', '925690734'
 );
+const PROP_GANHO_DATE = setting('HUBSPOT_PROP_GANHO_DATE', 'data_do_ganho');
+const PROP_APROVACAO_JURIDICA = setting('HUBSPOT_PROP_APROVACAO_JURIDICA', 'deal_validado_juridico');
 const STAGE_QUINQUENIO_EM_CONTATO_ID = settingNumeric(
   'HUBSPOT_STAGE_QUINQUENIO_EM_CONTATO_ID', '1419898635'
 );
@@ -65,7 +67,7 @@ export function hubspotRecordLink(objectType, recordId) {
 }
 
 const CONTACT_PROPERTIES = ['email','firstname','lastname','phone','hs_whatsapp_phone_number','contact_cpf','contact_fonte','contact_produto','hubspot_owner_id'];
-const DEAL_PROPERTIES = ['dealname','pipeline','dealstage','hubspot_owner_id','notes_last_updated','motivo_da_perda','hs_lastmodifieddate','produto'];
+const DEAL_PROPERTIES = ['dealname','pipeline','dealstage','hubspot_owner_id','notes_last_updated','motivo_da_perda','hs_lastmodifieddate','produto','closedate',PROP_GANHO_DATE,PROP_APROVACAO_JURIDICA];
 
 // ---------------------------------------------------------------------------
 // Roteamento por produto
@@ -406,7 +408,10 @@ function mapDeal(deal) {
   return { id: String(deal.id), dealName: p.dealname || null, pipeline: p.pipeline || null,
     stage: p.dealstage || null, ownerId: p.hubspot_owner_id || null,
     notesLastUpdated: p.notes_last_updated || null, motivoDaPerda: p.motivo_da_perda || null,
-    lastModifiedDate: p.hs_lastmodifieddate || null, produto: p.produto || null };
+    lastModifiedDate: p.hs_lastmodifieddate || null, produto: p.produto || null,
+    closeDate: p.closedate || null,
+    gainDate: p[PROP_GANHO_DATE] || null,
+    legalApproval: p[PROP_APROVACAO_JURIDICA] || null };
 }
 
 async function getContact(contactId, properties = CONTACT_PROPERTIES) {
@@ -1036,7 +1041,8 @@ export async function moveJuridicoSupportDeal(dealId) {
     let currentNames = await resolveDealNames(currentDeal.pipeline, currentDeal.stage);
     const isAllowedStage = (deal, names) => {
       const stage = normalizeStageName(names.stageNome || deal.stage);
-      return (String(deal.pipeline) === PIPELINE_CLOSER_ID &&
+      return stage === 'venda perdida' ||
+        (String(deal.pipeline) === PIPELINE_CLOSER_ID &&
           ['pendencia', 'desqualificado'].includes(stage)) ||
         (String(deal.pipeline) === PIPELINE_JURIDICO_AUDITORIA_ID &&
           stage === 'analise de prontuario');
@@ -1088,6 +1094,10 @@ export async function moveJuridicoSupportDeal(dealId) {
         properties: {
           pipeline: PIPELINE_JURIDICO_AUDITORIA_ID,
           dealstage: String(targetStages[0].id),
+          closedate: "",
+          [PROP_GANHO_DATE]: "",
+          [PROP_APROVACAO_JURIDICA]: "",
+          motivo_da_perda: "",
         },
       },
     });
@@ -1097,6 +1107,26 @@ export async function moveJuridicoSupportDeal(dealId) {
         String(updatedDeal.stage) !== String(targetStages[0].id)) {
       throw hubError('A etapa final do card não foi confirmada no HubSpot.', {
         code: 'JURIDICO_MOVEMENT_CONFIRMATION_FAILED',
+      });
+    }
+    if (updatedDeal.closeDate) {
+      throw hubError('A movimentação foi feita, mas a data de ganho não foi limpa no HubSpot.', {
+        code: 'JURIDICO_CLOSE_DATE_CLEAR_FAILED',
+      });
+    }
+    if (updatedDeal.gainDate) {
+      throw hubError('A movimentação foi feita, mas o campo Data do ganho não foi limpo no HubSpot.', {
+        code: 'JURIDICO_GAIN_DATE_CLEAR_FAILED',
+      });
+    }
+    if (updatedDeal.legalApproval) {
+      throw hubError('A movimentação foi feita, mas o campo Aprovado pelo Jurídico não foi limpo no HubSpot.', {
+        code: 'JURIDICO_APPROVAL_CLEAR_FAILED',
+      });
+    }
+    if (updatedDeal.motivoDaPerda) {
+      throw hubError('A movimentação foi feita, mas o motivo da perda não foi limpo no HubSpot.', {
+        code: 'JURIDICO_LOSS_REASON_CLEAR_FAILED',
       });
     }
 
