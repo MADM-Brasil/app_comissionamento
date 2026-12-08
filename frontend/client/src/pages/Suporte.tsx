@@ -650,15 +650,6 @@ function MovimentarTab({
 function MovimentacaoJuridicoTab() {
   const [link, setLink] = useState("");
   const [loading, setLoading] = useState(false);
-  const [results, setResults] = useState<Array<{
-    ticketId: number | string;
-    dealId?: string;
-    link: string;
-    success: boolean;
-    status: "movimentado" | "bloqueado" | "erro";
-    etapabloqueada?: string | null;
-    message: string;
-  }>>([]);
   const [history, setHistory] = useState<JuridicoMovementHistoryItem[]>([]);
   const [historyLoading, setHistoryLoading] = useState(true);
   const [historyError, setHistoryError] = useState<string | null>(null);
@@ -718,7 +709,6 @@ function MovimentacaoJuridicoTab() {
 
     setLoading(true);
     setFeedback(null);
-    setResults([]);
 
     try {
       const response = await fetch(`${API_BASE}/suporte/movimentacao-juridico`, {
@@ -733,12 +723,14 @@ function MovimentacaoJuridicoTab() {
       }
 
       const movementResults = Array.isArray(data.data) ? data.data : [];
-      setResults(movementResults);
+      const movedCount = movementResults.filter((item: any) => item.status === "movimentado").length;
+      const blockedCount = movementResults.filter((item: any) => item.status === "bloqueado").length;
+      const errorCount = movementResults.filter((item: any) => item.status === "erro").length;
       const hasErrors = movementResults.some((item: any) => item.status === "erro");
       const hasBlocked = movementResults.some((item: any) => item.status === "bloqueado");
       setFeedback({
         type: hasErrors ? "error" : hasBlocked ? "blocked" : "success",
-        message: data.message || "Solicitação processada.",
+        message: `Processados: ${movedCount} concluído(s), ${blockedCount} bloqueado(s), ${errorCount} erro(s).`,
       });
       setLink("");
       await loadHistory();
@@ -790,7 +782,7 @@ function MovimentacaoJuridicoTab() {
               disabled={loading}
             />
             <p className="mt-2 rounded-md bg-blue-50 px-3 py-2 text-xs text-blue-800" role="note">
-              São aceitos até 50 cards nas etapas Pendência ou Desqualificado do Closer e Análise de prontuário do pipeline Jurídico Auditoria de Ganho.
+                  São aceitos até 50 cards nas etapas Pendência, Desqualificado ou Venda Perdida do Closer e Análise de prontuário do pipeline Jurídico Auditoria de Ganho.
             </p>
           </div>
 
@@ -807,36 +799,6 @@ function MovimentacaoJuridicoTab() {
             >
               <p>{feedback.message}</p>
             </div>
-          )}
-
-          {results.length > 0 && (
-            <ul className="space-y-2" aria-label="Resultado das movimentações jurídicas">
-              {results.map((result) => (
-                <li
-                  key={result.ticketId}
-                  className={cn(
-                    "rounded-lg border p-3 text-sm",
-                    result.status === "movimentado" && "border-green-200 bg-green-50",
-                    result.status === "bloqueado" && "border-amber-200 bg-amber-50",
-                    result.status === "erro" && "border-red-200 bg-red-50",
-                  )}
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="font-semibold text-[#0f172a]">
-                      Ticket #{result.ticketId}{result.dealId ? ` · Deal ${result.dealId}` : ""}
-                    </span>
-                    <span className="text-xs font-semibold uppercase text-[#475569]">{result.status}</span>
-                  </div>
-                  <p className="mt-1 break-all text-xs text-[#64748b]">{result.link}</p>
-                  <p className="mt-1 text-[#334155]">{result.message}</p>
-                  {result.status === "bloqueado" && (
-                    <p className="mt-1 font-medium text-amber-900">
-                      Etapa bloqueada: {result.etapabloqueada || "não identificada"}
-                    </p>
-                  )}
-                </li>
-              ))}
-            </ul>
           )}
 
           <div className="flex justify-end">

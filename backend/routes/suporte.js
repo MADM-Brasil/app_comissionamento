@@ -2122,7 +2122,9 @@ router.patch('/tickets-suporte/:id', asyncRoute(async (req, res) => {
 
   notify({
     tipo: 'info',
-    titulo: 'Atualização da solicitação',
+    titulo: hasStatus && String(status).toLowerCase().includes('conclu')
+      ? 'Solicitação concluída'
+      : 'Atualização da solicitação',
     destinatario: result.solicitante_email,
     mensagem:
       `Sua solicitação "${result.titulo}" foi atualizada.\n` +
