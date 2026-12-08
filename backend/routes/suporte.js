@@ -37,6 +37,17 @@ const STATUS_MAP = Object.freeze({
   fora_pipeline: 'Fora do Pipeline', no_pipeline: 'No Pipeline',
 });
 const SUPPORT_STATUSES = new Set(Object.values(STATUS_MAP));
+const REPORT_STATUSES = new Set([
+  'Aberto',
+  'ENVIADO',
+  'SUSPEITO',
+  'CONCLUÍDO',
+  'ERRO',
+  'BLOQUEADO',
+  'ANALISE',
+  'REVISÃO',
+  'CANCELADO',
+]);
 
 // Status de tickets_movimentacao_lead que podem ser reprocessados pelo SalesOps.
 // Exclui "processando" (worker está com o lock), "pendente" (já na fila) e
@@ -1378,7 +1389,8 @@ router.get('/ticket-suporte', requireReportAccess, asyncRoute(async (req, res) =
   const { page, limit, offset } = pageParams(req.query);
   const result = await pool.query(`
     SELECT id_ticket AS id_ticket_suporte, titulo,
-           COALESCE(metadados->>'assunto', titulo) AS assunto, descricao, status,
+           COALESCE(metadados->>'assunto', titulo) AS assunto, descricao,
+           CASE WHEN LOWER(TRIM(COALESCE(status,''))) = 'aberto' THEN 'ENVIADO' ELSE status END AS status,
            COALESCE(metadados->>'solicitante_nome','') AS solicitante_nome,
            COALESCE(metadados->>'equipe_nome','') AS equipe_nome,
            COALESCE(metadados->>'observacao_sales_ops','') AS observacao_sales_ops,
@@ -1548,7 +1560,7 @@ router.post('/ticket-suporte', requireReportAccess, upload.array('arquivos', 5),
     INSERT INTO app_comissionamento.tickets_suporte
     (solicitante_usuario_id, categoria, tipo_ticket, prioridade, status, titulo, descricao,
      origem_ticket, encaminhado_em, atualizado_em, metadados)
-    VALUES ($1,$2,'Reporte','NORMAL','Aberto',$3,$4,'suporte comissionamento',NOW(),NOW(),$5)
+    VALUES ($1,$2,'Reporte','NORMAL','ENVIADO',$3,$4,'suporte comissionamento',NOW(),NOW(),$5)
     RETURNING id_ticket`,
     [PLACEHOLDER_UUID, subject, title, description, JSON.stringify(metadata)]
   );
@@ -2037,7 +2049,7 @@ router.patch('/tickets-suporte/:id', asyncRoute(async (req, res) => {
 
   const rawStatus = hasStatus ? text(req.body.status, 'Status', { required: true, max: 40 }) : null;
   const status = hasStatus
-    ? [...SUPPORT_STATUSES].find(value => normalizeAccessValue(value) === normalizeAccessValue(rawStatus))
+    ? [...REPORT_STATUSES].find(value => normalizeAccessValue(value) === normalizeAccessValue(rawStatus))
     : null;
   if (hasStatus && !status) throw fail(400, 'Status de suporte inválido.');
 
