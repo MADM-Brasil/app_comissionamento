@@ -1796,7 +1796,8 @@ export async function loadDiscadorResultado(options = {}) {
   );
 }
 
-async function loadDiscadorResultadoUncached({ start, end, priority = 'high' }) {
+async function loadDiscadorResultadoUncached({ start, end, granularity, priority = 'high' }) {
+  const daily = granularity === 'daily';
   const query = `
     WITH periodo AS MATERIALIZED (
       SELECT $1::date AS inicio, $2::date AS fim
@@ -1864,6 +1865,7 @@ async function loadDiscadorResultadoUncached({ start, end, priority = 'high' }) 
       SELECT
         COALESCE(NULLIF(TRIM(o.agent_name),''),'(sem agente)')      AS agent_name,
         COALESCE(NULLIF(TRIM(o.campaign_name),''),'(sem campanha)') AS campaign_name,
+        o.call_date::date AS data,
         o.tma,
         COALESCE(c.categoria,'outros') AS categoria
       FROM madm.view_base_olos_temp o
@@ -1948,6 +1950,7 @@ async function loadDiscadorResultadoUncached({ start, end, priority = 'high' }) 
     assinaturas_atribuidas AS (
       SELECT
         au.deal_id,
+        au.data_assinatura::date AS data,
         CASE
           WHEN cu_ag.nome_key IS NOT NULL THEN ul.agent_name
           ELSE COALESCE(NULLIF(TRIM(cp.nome), ''), ul.agent_name, '(sem agente)')
@@ -1964,16 +1967,18 @@ async function loadDiscadorResultadoUncached({ start, end, priority = 'high' }) 
     ),
     assinaturas_agregadas AS (
       SELECT
+        CASE WHEN $3::boolean THEN data ELSE NULL::date END AS data,
         ${sqlNameKey('agent_name')}    AS agent_key,
         UPPER(TRIM(campaign_name))     AS campaign_key,
         MAX(agent_name)                AS agent_name,
         MAX(campaign_name)             AS campaign_name,
         COUNT(*)                       AS assinados
       FROM assinaturas_atribuidas
-      GROUP BY 1, 2
+      GROUP BY 1, 2, 3
     ),
     discagens_agregadas AS (
       SELECT
+        CASE WHEN $3::boolean THEN data ELSE NULL::date END AS data,
         ${sqlNameKey('agent_name')}    AS agent_key,
         UPPER(TRIM(campaign_name))     AS campaign_key, 
         MAX(agent_name)                AS agent_name,
@@ -1986,9 +1991,10 @@ async function loadDiscadorResultadoUncached({ start, end, priority = 'high' }) 
         COUNT(*) FILTER (WHERE categoria IN ('cpc_sem_negocio','cpc_a')) AS cpc_total,
         SUM(COALESCE(tma,0)) AS tma_total
       FROM base
-      GROUP BY 1, 2
+      GROUP BY 1, 2, 3
     )
     SELECT
+      COALESCE(d.data, s.data)                  AS data,
       COALESCE(d.agent_name, s.agent_name)       AS agent_name,
       COALESCE(d.campaign_name, s.campaign_name) AS campaign_name,
       cu.colaborador_id,
@@ -2013,6 +2019,7 @@ async function loadDiscadorResultadoUncached({ start, end, priority = 'high' }) 
     FULL OUTER JOIN assinaturas_agregadas s
       ON s.agent_key    = d.agent_key
      AND s.campaign_key = d.campaign_key
+     AND s.data IS NOT DISTINCT FROM d.data
     LEFT JOIN colaboradores_unicos cu
       ON cu.nome_key = COALESCE(d.agent_key, s.agent_key)
     CROSS JOIN periodo p
@@ -2020,11 +2027,12 @@ async function loadDiscadorResultadoUncached({ start, end, priority = 'high' }) 
     ORDER BY 1, 2
   `;
 
-  const result = await analyticsQuery(query, [start, end], priority);
+  const result = await analyticsQuery(query, [start, end, daily], priority);
   const label = 'discador-resultado';
   warnIfLarge(result.rows, label);
 
   const rows = result.rows.map((r) => ({
+    ...(r.data == null ? {} : { data: r.data }),
     agent_name: r.agent_name,
     campaign_name: r.campaign_name,
     colaborador_id: r.colaborador_id ?? null,

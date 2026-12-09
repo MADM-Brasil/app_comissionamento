@@ -10,6 +10,11 @@ import {
   ChevronDown, ArrowDown, ArrowUp,
 } from "lucide-react";
 import {
+  Area, AreaChart, CartesianGrid, Legend, ResponsiveContainer,
+  Tooltip as RechartsTooltip, XAxis, YAxis,
+} from "recharts";
+import { fetchAssinados, fetchLeadsRecebidos } from "@/lib/api";
+import {
   fetchResultadoDiscador,
   sumRows,
   groupBy,
@@ -134,6 +139,13 @@ const mm = (s: number) => {
 const cvOf = (as: number, ca: number) => (ca > 0 ? as / ca : 0);
 const txOf = (cp: number, d: number) => (d > 0 ? cp / d : 0);
 const qrOf = (qd: number, d: number) => (d > 0 ? qd / d : 0);
+
+type DailyEvolutionPoint = {
+  date: string;
+  received: number;
+  signed: number;
+  dialerSigned: number;
+};
 
 type View = "gerencial" | "operacional";
 type SubView = "equipes" | "agentes" | "campanhas";
@@ -295,6 +307,9 @@ export default function ResultDiscador() {
   const [rows, setRows] = useState<DiscadorRow[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [dailyChartData, setDailyChartData] = useState<DailyEvolutionPoint[]>([]);
+  const [dailyChartLoading, setDailyChartLoading] = useState(false);
+  const [dailyChartError, setDailyChartError] = useState<string | null>(null);
 
   // Filtros locais (aba Operacional)
   const [campaignFilter, setCampaignFilter] = useState<string>("");
@@ -312,6 +327,7 @@ export default function ResultDiscador() {
   // resolver, uma resposta atrasada de A ou B sobrescreve o resultado
   // de C e a tela mostra dados de um período que não é o selecionado.
   const reqIdRef = useRef(0);
+  const dailyReqIdRef = useRef(0);
 
   // ── Carregamento
   const reload = useCallback(async () => {
@@ -384,6 +400,109 @@ export default function ResultDiscador() {
     }
     return { ids, names };
   }, [collaborators]);
+
+  useEffect(() => {
+    if (!currentStartDate || !currentEndDate || currentStartDate >= currentEndDate) {
+      setDailyChartData([]);
+      setDailyChartLoading(false);
+      setDailyChartError(null);
+      return;
+    }
+
+    const requestId = ++dailyReqIdRef.current;
+    const inclusiveEnd = new Date(`${currentEndDate}T00:00:00.000Z`);
+    inclusiveEnd.setUTCDate(inclusiveEnd.getUTCDate() - 1);
+    const discadorEnd = inclusiveEnd.toISOString().slice(0, 10);
+    const metricParams = {
+      start: currentStartDate,
+      end: currentEndDate,
+      equipe: filters.equipe !== "todas" ? filters.equipe : undefined,
+      colaborador: filters.colaborador !== "todos" ? filters.colaborador : undefined,
+      granularity: "daily" as const,
+    };
+
+    setDailyChartLoading(true);
+    setDailyChartError(null);
+    void Promise.all([
+      fetchResultadoDiscador({
+        start: currentStartDate,
+        end: discadorEnd,
+        granularity: "daily",
+      }),
+      fetchLeadsRecebidos(metricParams),
+      fetchAssinados(metricParams),
+    ]).then(([dialRows, receivedRows, signedRows]) => {
+      if (requestId !== dailyReqIdRef.current) return;
+
+      const scopedDialRows = applyScope(
+        dialRows.filter((row) => !isExcludedTeam(row.nome_equipe)),
+        filters,
+        collabIndex,
+      ).filter((row) => !isHiddenRow(row, hiddenCollabKeys));
+      const dates = new Map<string, DailyEvolutionPoint>();
+      const ensureDate = (date: string) => {
+        if (!dates.has(date)) {
+          dates.set(date, {
+            date: `${date.slice(8, 10)}/${date.slice(5, 7)}`,
+            received: 0,
+            signed: 0,
+            dialerSigned: 0,
+          });
+        }
+        return dates.get(date)!;
+      };
+      const addMetricRows = (
+        items: { data?: string; periodo?: string; total: number; colaborador: string; equipe?: string }[],
+        key: "received" | "signed",
+      ) => {
+        for (const item of items) {
+          const date = String(item.data ?? item.periodo ?? "").slice(0, 10);
+          if (!date) continue;
+          if (isExcludedTeam(item.equipe)) continue;
+          if (hiddenCollabKeys.names.has(normKey(item.colaborador))) continue;
+          if (filters.unidadeId != null) {
+            const collaborator = collabIndex.byName.get(normKey(item.colaborador));
+            const unitId = collaborator?.unidadeId ?? (collaborator as any)?.unidade_id;
+            if (unitId == null || Number(unitId) !== Number(filters.unidadeId)) continue;
+          }
+          ensureDate(date)[key] += Number(item.total) || 0;
+        }
+      };
+
+      addMetricRows(receivedRows, "received");
+      addMetricRows(signedRows, "signed");
+      for (const row of scopedDialRows) {
+        const date = String(row.data ?? "").slice(0, 10);
+        if (!date) continue;
+        const point = ensureDate(date);
+        point.dialerSigned += Number(row.assinados) || 0;
+      }
+
+      const chartData: DailyEvolutionPoint[] = [];
+      const date = new Date(`${currentStartDate}T00:00:00.000Z`);
+      const endDate = new Date(`${currentEndDate}T00:00:00.000Z`);
+      while (date < endDate) {
+        const isoDate = date.toISOString().slice(0, 10);
+        chartData.push(ensureDate(isoDate));
+        date.setUTCDate(date.getUTCDate() + 1);
+      }
+      setDailyChartData(chartData);
+    }).catch((err: unknown) => {
+      if (requestId !== dailyReqIdRef.current) return;
+      console.error("Erro ao carregar evolução diária do discador:", err);
+      setDailyChartData([]);
+      setDailyChartError(err instanceof Error ? err.message : "Falha ao carregar a evolução diária.");
+    }).finally(() => {
+      if (requestId === dailyReqIdRef.current) setDailyChartLoading(false);
+    });
+
+    return () => {
+      if (requestId === dailyReqIdRef.current) dailyReqIdRef.current++;
+    };
+  }, [
+    currentStartDate, currentEndDate, filters.equipe, filters.colaborador,
+    filters.unidadeId, collabIndex, hiddenCollabKeys,
+  ]);
 
   // ── Derivados
   // Linhas no escopo de equipe / unidade / colaborador (FilterBar).
@@ -665,6 +784,9 @@ export default function ResultDiscador() {
               T={T}
               teamGroups={teamGroups}
               insights={insights}
+              dailyChartData={dailyChartData}
+              dailyChartLoading={dailyChartLoading}
+              dailyChartError={dailyChartError}
               teamMetric={teamMetric}
               setTeamMetric={setTeamMetric}
             />
@@ -699,11 +821,15 @@ export default function ResultDiscador() {
 // VIEW GERENCIAL
 // ============================================================
 function GerencialView({
-  T, teamGroups, insights, teamMetric, setTeamMetric,
+  T, teamGroups, insights, dailyChartData, dailyChartLoading, dailyChartError,
+  teamMetric, setTeamMetric,
 }: {
   T: DiscadorTotals;
   teamGroups: ReturnType<typeof groupBy>;
   insights: string[];
+  dailyChartData: DailyEvolutionPoint[];
+  dailyChartLoading: boolean;
+  dailyChartError: string | null;
   teamMetric: MetricKey;
   setTeamMetric: (m: MetricKey) => void;
 }) {
@@ -827,6 +953,43 @@ function GerencialView({
           </div>
         </Card>
       </div>
+
+      <Card className="p-5">
+        <h3 className="text-sm font-bold text-[#0f172a] mb-1">Evolução Diária</h3>
+        <p className="text-xs text-[#64748b] mb-4">
+          Recebidos, assinados e assinados pela discadora por dia.
+        </p>
+        {dailyChartError ? (
+          <div className="flex items-center gap-2 min-h-[220px] justify-center text-sm text-red-700">
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+            Não foi possível carregar a evolução diária: {dailyChartError}
+          </div>
+        ) : dailyChartLoading ? (
+          <div className="flex items-center justify-center h-[220px] gap-2 text-sm text-[#64748b]">
+            <Loader2 className="w-4 h-4 animate-spin" /> Carregando evolução diária…
+          </div>
+        ) : dailyChartData.length === 0 ? (
+          <div className="flex items-center justify-center h-[220px] text-sm text-[#94a3b8]">
+            Nenhum dado diário disponível no período.
+          </div>
+        ) : (
+          <ResponsiveContainer width="100%" height={280}>
+            <AreaChart data={dailyChartData}>
+              <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" vertical={false} />
+              <XAxis dataKey="date" tick={{ fontSize: 10, fill: "#64748b" }} axisLine={false} tickLine={false} />
+              <YAxis tick={{ fontSize: 10, fill: "#64748b" }} axisLine={false} tickLine={false} width={44} />
+              <RechartsTooltip
+                formatter={(value: number, name: string) => [fmtInt(value), name]}
+                contentStyle={{ borderRadius: 8, borderColor: "#e2e8f0", fontSize: 12 }}
+              />
+              <Legend iconType="circle" wrapperStyle={{ fontSize: 11 }} />
+              <Area type="monotone" dataKey="received" name="Recebidos" stroke="#16A34A" fill="#16A34A" fillOpacity={0.12} strokeWidth={2} />
+              <Area type="monotone" dataKey="signed" name="Assinados" stroke="#2F6FED" fill="#2F6FED" fillOpacity={0.12} strokeWidth={2} />
+              <Area type="monotone" dataKey="dialerSigned" name="Assinados Discadora" stroke="#8B5CF6" fill="#8B5CF6" fillOpacity={0.12} strokeWidth={2} />
+            </AreaChart>
+          </ResponsiveContainer>
+        )}
+      </Card>
 
       {/* Time bars + Insights */}
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">

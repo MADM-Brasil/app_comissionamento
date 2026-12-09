@@ -33,11 +33,18 @@ router.get('/resultado', async (req, res) => {
   const period = parsePeriod(req, res);
   if (!period) return;
 
+  const granularity = String(req.query.granularity || '');
+  if (granularity && granularity !== 'daily') {
+    return res.status(400).json({ error: 'granularity deve ser daily.' });
+  }
+
   try {
     // loadDiscadorResultado já usa cacheFirst com esta MESMA key.
     // Envolver de novo em cacheFirst aqui fazia a requisição esperar por
     // ela mesma (trava) e a página nunca recebia os dados.
-    const rows = await loadDiscadorResultado(period);
+    const rows = await loadDiscadorResultado(
+      granularity ? { ...period, granularity } : period,
+    );
     res.json(rows);
   } catch (err) {
     console.error('[discador/resultado]', err);
