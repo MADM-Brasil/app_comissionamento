@@ -25,6 +25,7 @@ export interface DiscadorRow {
   tma_total: number;
   assinados: number;
   conversao_ass_cpc_a: number;
+  data?: string;
   periodo_inicio?: string;
   periodo_fim?: string;
 }
@@ -32,6 +33,7 @@ export interface DiscadorRow {
 export interface ResultDiscadorParams {
   start: string;                 // YYYY-MM-DD
   end: string;                   // YYYY-MM-DD
+  granularity?: 'daily';
 }
 
 /**
@@ -47,6 +49,7 @@ export async function fetchResultadoDiscador(
   const search = new URLSearchParams();
   search.set('start', params.start);
   search.set('end', params.end);
+  if (params.granularity) search.set('granularity', params.granularity);
 
   // A API autentica por sessão (cookie). Sem `credentials: 'include'` o
   // navegador não envia o cookie e o backend responde 401 (Não autenticado).
