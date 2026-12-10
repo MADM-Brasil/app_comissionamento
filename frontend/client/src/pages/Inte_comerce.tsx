@@ -13,6 +13,9 @@ import {
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import {
+  Popover, PopoverAnchor, PopoverContent,
+} from "@/components/ui/popover";
+import {
   ResponsiveContainer, BarChart, Bar, AreaChart, Area, XAxis, YAxis,
   CartesianGrid, Tooltip, Legend,
 } from "recharts";
@@ -31,6 +34,10 @@ import {
   type InteComerceReason, type InteComerceDaily,
   type InteComerceCollaborator, type InteComerceTeam,
 } from "@/lib/inteComerce";
+import { fetchResultadoDiscador } from "@/lib/resultDiscador";
+import {
+  applyScope, buildCollabIndex, collabId, isHiddenRow, normKey,
+} from "@/lib/discadorFilters";
 
 // ───────────────────────────────────────────────────────────
 const EXCLUDED_TEAMS: string[] = [
@@ -43,6 +50,9 @@ const EXCLUDED_TEAMS: string[] = [
 ];
 const EXCLUDED_TEAMS_UPPER = new Set(
   EXCLUDED_TEAMS.map((t) => String(t).trim().toUpperCase()).filter(Boolean),
+);
+const EXTRA_EXCLUDED_DIALER_TEAMS = new Set(
+  ["Equipe Priscila", "Equipe Maiana", "Equipe Marcio"].map((t) => t.toUpperCase()),
 );
 function isExcludedTeam(team: string | null | undefined): boolean {
   if (!team) return false;
@@ -213,19 +223,20 @@ function formatMotivo(raw: string | undefined | null): string {
   );
 }
 
-// `maxDay` limita o período ao mesmo dia do mês de referência
-// (ex.: mês atual no dia 23 → comparação puxa apenas do dia 01 ao 23).
-function getMonthPeriod(month: string, today: string, maxDay?: number | null) {
+// `throughDay` limita o comparativo ao último dia disponível na referência.
+function getMonthPeriod(month: string, today: string, throughDay?: number | null) {
   const [year, monthNumber] = month.split("-").map(Number);
   const start = `${month}-01`;
   const nextMonth = new Date(Date.UTC(year, monthNumber, 1)).toISOString().slice(0, 10);
   const tomorrow = new Date(Date.parse(`${today}T00:00:00Z`) + 86_400_000)
     .toISOString().slice(0, 10);
   let end = nextMonth < tomorrow ? nextMonth : tomorrow;
-  if (maxDay && maxDay > 0) {
-    const sameDayEnd = new Date(Date.UTC(year, monthNumber - 1, maxDay + 1))
+  if (throughDay != null && throughDay > 0) {
+    const lastDayOfMonth = new Date(Date.UTC(year, monthNumber, 0)).getUTCDate();
+    const alignedDay = Math.min(throughDay, lastDayOfMonth);
+    const alignedEnd = new Date(Date.UTC(year, monthNumber - 1, alignedDay + 1))
       .toISOString().slice(0, 10);
-    if (sameDayEnd < end) end = sameDayEnd;
+    if (alignedEnd < end) end = alignedEnd;
   }
   return { start, end };
 }
@@ -390,6 +401,64 @@ type Row = {
 type ComparisonSlice = Pick<InteComerceOverview, "recebidos" | "assinados" | "ganhos" | "protocolados">;
 type ComparisonBlock = { day: ComparisonSlice | null; month: ComparisonSlice };
 type AllResult = Awaited<ReturnType<typeof fetchInteComerceAll>>;
+
+function ComparisonDelta({
+  current,
+  compared,
+  currentLabel,
+  comparedLabel,
+}: {
+  current: number;
+  compared: number;
+  currentLabel: string;
+  comparedLabel: string;
+}) {
+  const variation = compared === 0 ? null : ((current - compared) / compared) * 100;
+  const variationLabel = variation == null
+    ? "—"
+    : `${variation > 0 ? "+" : ""}${variation.toFixed(1).replace(".", ",")}%`;
+
+  return (
+    <div className="group relative inline-flex">
+      <button
+        type="button"
+        aria-label={`Variação comparativa: ${variationLabel}. Ver totais dos períodos`}
+        className={cn(
+          "rounded px-1.5 py-0.5 text-[10px] md:text-xs font-semibold tabular-nums",
+          "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2F6FED]",
+          variation == null
+            ? "bg-slate-100 text-slate-500"
+            : variation > 0
+              ? "bg-emerald-50 text-emerald-700"
+              : variation < 0
+                ? "bg-red-50 text-red-700"
+                : "bg-slate-100 text-slate-600",
+        )}
+      >
+        {variationLabel}
+      </button>
+      <div
+        role="tooltip"
+        className={cn(
+          "pointer-events-none invisible absolute bottom-full right-0 z-50 mb-2",
+          "w-64 max-w-[calc(100vw-2rem)] rounded-md border border-slate-200 bg-white p-3",
+          "text-xs opacity-0 shadow-md transition-opacity",
+          "group-hover:visible group-hover:opacity-100 group-focus-within:visible group-focus-within:opacity-100",
+        )}
+      >
+        <p className="mb-2 font-semibold text-slate-800">Totais comparados</p>
+        <div className="flex items-center justify-between gap-3">
+          <span className="text-slate-500">{currentLabel}</span>
+          <strong className="tabular-nums text-slate-900">{formatInt(current)}</strong>
+        </div>
+        <div className="mt-1 flex items-center justify-between gap-3">
+          <span className="text-slate-500">{comparedLabel}</span>
+          <strong className="tabular-nums text-slate-900">{formatInt(compared)}</strong>
+        </div>
+      </div>
+    </div>
+  );
+}
 
 const REC_PRIORITY_STYLES: Record<
   RecommendationPriority,
@@ -668,6 +737,22 @@ const EvolucaoTooltip = ({ active, payload, label }: any) => {
 
 export default function Inte_commerce() {
   const { collaborators } = useAppStore();
+  const discadorCollabIndex = useMemo(
+    () => buildCollabIndex(collaborators),
+    [collaborators],
+  );
+  const hiddenDiscadorKeys = useMemo(() => {
+    const ids = new Set<string>();
+    const names = new Set<string>();
+    for (const collaborator of collaborators) {
+      if (!isHiddenCollaborator(collaborator)) continue;
+      const id = collabId(collaborator);
+      if (id) ids.add(id);
+      const name = normKey(collaborator.name);
+      if (name) names.add(name);
+    }
+    return { ids, names };
+  }, [collaborators]);
   const [today] = useState(() => new Intl.DateTimeFormat("en-CA", { timeZone: "America/Sao_Paulo" }).format(new Date()));
   const [viewMode, setViewMode] = useState<"safra" | "producao">("safra");
   const [periodGranularity, setPeriodGranularity] = useState<"day" | "week" | "month">("month");
@@ -777,15 +862,22 @@ export default function Inte_commerce() {
     };
   }, [activeWeek, dateLimits, periodGranularity, selectedDay, selectedMonth, today]);
 
-  // Último dia considerado no mês de referência quando ele ainda não terminou
-  // (mês atual). Mês completo → null (compara o mês inteiro).
+  // Último dia disponível no período de referência; o comparativo mensal
+  // usa esse mesmo dia do mês comparado.
   const referenceDayLimit = useMemo(() => {
-    if (!reportPeriod.start || !reportPeriod.end || reportPeriod.unavailable) return null;
-    const [year, month] = selectedMonth.split("-").map(Number);
+    if (
+      periodGranularity !== "month" ||
+      !reportPeriod.start ||
+      !reportPeriod.end ||
+      reportPeriod.unavailable
+    ) return null;
+    const [year, month] = reportPeriod.start.split("-").map(Number);
     const nextMonth = new Date(Date.UTC(year, month, 1)).toISOString().slice(0, 10);
     if (reportPeriod.end >= nextMonth) return null;
-    return new Date(Date.parse(`${reportPeriod.end}T00:00:00Z`) - 86_400_000).getUTCDate();
-  }, [reportPeriod, selectedMonth]);
+    const lastAvailableDate = Date.parse(`${reportPeriod.end}T00:00:00Z`) - 86_400_000;
+    if (lastAvailableDate < Date.parse(`${reportPeriod.start}T00:00:00Z`)) return null;
+    return new Date(lastAvailableDate).getUTCDate();
+  }, [periodGranularity, reportPeriod]);
 
   const comparisonPeriod = useMemo(() => {
     if (periodGranularity === "day") {
@@ -828,6 +920,10 @@ export default function Inte_commerce() {
   const [productionComparison, setProductionComparison] = useState<ComparisonBlock | null>(null);
   const [comparisonResult, setComparisonResult] = useState<AllResult | null>(null);
   const [comparisonError, setComparisonError] = useState<string | null>(null);
+  const [discadorSigned, setDiscadorSigned] = useState<number | null>(null);
+  const [discadorSignedError, setDiscadorSignedError] = useState<string | null>(null);
+  const [discadorSignedLoading, setDiscadorSignedLoading] = useState(false);
+  const [signedOriginPopoverOpen, setSignedOriginPopoverOpen] = useState(false);
   const [overview, setOverview] = useState<InteComerceOverview>(EMPTY_OVERVIEW);
   const [strategic, setStrategic] = useState<InteComerceStrategic>(EMPTY_STRATEGIC);
   const [funnel, setFunnel] = useState<InteComerceFunnel>(EMPTY_FUNNEL);
@@ -856,6 +952,9 @@ export default function Inte_commerce() {
       setCollabTable([]);
       setTeamTable([]);
       setTableError(null);
+      setDiscadorSigned(null);
+      setDiscadorSignedError(null);
+      setDiscadorSignedLoading(false);
       setSafraComparison(null);
       setProductionComparison(null);
       setComparisonResult(null);
@@ -867,6 +966,9 @@ export default function Inte_commerce() {
     setLoading(true);
     setError(null);
     setTableError(null);
+    setDiscadorSigned(null);
+    setDiscadorSignedError(null);
+    setDiscadorSignedLoading(true);
 
     const produtoNormalizado =
       produto && produto !== "Todos" ? produto : undefined;
@@ -926,7 +1028,9 @@ export default function Inte_commerce() {
         );
       }
 
-      const [tableResult, wave2DailyResult] = await Promise.allSettled([
+      const dialerEnd = new Date(Date.parse(`${reportPeriod.end}T00:00:00Z`) - 86_400_000)
+        .toISOString().slice(0, 10);
+      const [tableResult, wave2DailyResult, dialerResult] = await Promise.allSettled([
         grouping === "team"
           ? fetchInteComerceTeams(params).then((data) => ({ kind: "team" as const, data }))
           : fetchInteComerceCollaborators(params).then((data) => ({ kind: "person" as const, data })),
@@ -935,6 +1039,7 @@ export default function Inte_commerce() {
           fetchAssinados(dailySeriesParams),
           fetchGanhos(dailySeriesParams),
         ]),
+        fetchResultadoDiscador({ start: reportPeriod.start, end: dialerEnd }),
       ]);
       if (requestId !== reloadRequestRef.current) return;
 
@@ -949,6 +1054,29 @@ export default function Inte_commerce() {
         );
         if (grouping === "team") setTeamTable([]);
         else setCollabTable([]);
+      }
+
+      if (dialerResult.status === "fulfilled") {
+        const scopedDialerRows = applyScope(
+          dialerResult.value.filter((row) => {
+            const team = String(row.nome_equipe || "").trim().toUpperCase();
+            return !isExcludedTeam(row.nome_equipe) && !EXTRA_EXCLUDED_DIALER_TEAMS.has(team);
+          }),
+          { equipe, colaborador, unidadeId: filters.unidadeId },
+          discadorCollabIndex,
+        ).filter((row) => !isHiddenRow(row, hiddenDiscadorKeys));
+        setDiscadorSigned(
+          scopedDialerRows.reduce((total, row) => total + (Number(row.assinados) || 0), 0),
+        );
+        setDiscadorSignedError(null);
+      } else {
+        console.error("Erro ao carregar assinados da Discadora:", dialerResult.reason);
+        setDiscadorSigned(null);
+        setDiscadorSignedError(
+          dialerResult.reason instanceof Error
+            ? dialerResult.reason.message
+            : "Falha ao carregar os assinados da Discadora.",
+        );
       }
 
       const [wave3DailyResult, monthCompareResult] = await Promise.allSettled([
@@ -1001,11 +1129,12 @@ export default function Inte_commerce() {
       if (requestId === reloadRequestRef.current) {
         setLoading(false);
         setModeChangeInProgress(false);
+        setDiscadorSignedLoading(false);
       }
     }
   }, [
     reportPeriod, equipe, colaborador, colaboradorId, produto, filters.unidadeId,
-    grouping, viewMode, comparisonPeriod,
+    grouping, viewMode, comparisonPeriod, discadorCollabIndex, hiddenDiscadorKeys,
   ]);
 
   useEffect(() => {
@@ -1076,6 +1205,17 @@ export default function Inte_commerce() {
   const comparisonReasons = comparisonResult?.reasons ?? [];
   const comparisonDaily = comparisonResult?.daily ?? [];
   const hasComparison = !!comparisonResult;
+  const comparisonAggregates = useMemo<Partial<Record<StatKey, number>> | null>(
+    () => comparisonOverview ? {
+      received: comparisonOverview.recebidos,
+      contact: comparisonOverview.em_contato_crm,
+      signed: comparisonOverview.assinados,
+      gained: comparisonOverview.ganhos,
+      protocolados: comparisonOverview.protocolados,
+      disq: comparisonOverview.desqualificados,
+    } : null,
+    [comparisonOverview],
+  );
 
   const seriesData = useMemo(() => {
     if (periodGranularity !== "month") {
@@ -1442,6 +1582,12 @@ export default function Inte_commerce() {
     : periodGranularity === "week"
       ? `Semana ${activeComparisonWeek?.label ?? ""}`
       : `Total ${comparisonMonth ?? ""}`;
+  const comparedPeriodDetailLabel =
+    periodGranularity === "month" && referenceDayLimit != null && comparisonPeriod
+      ? `${comparedPeriodLabel} · até dia ${String(
+          new Date(Date.parse(`${comparisonPeriod.end}T00:00:00Z`) - 86_400_000).getUTCDate(),
+        ).padStart(2, "0")}`
+      : comparedPeriodLabel;
 
   const handleExportCsv = () => {
     if (filteredTable.length === 0) return;
@@ -1880,24 +2026,130 @@ export default function Inte_commerce() {
             </div>
           </div>
           <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-4 xl:gap-6">
-            {STAT_CARDS.map((card) => (
-              <div key={card.key} className="card p-4 md:p-5 flex flex-col justify-between min-h-[110px]">
-                <div className="text-xs md:text-sm text-[#64748b] font-medium leading-tight min-h-[28px]">
-                  {getCardLabel(card)}
-                </div>
+            {STAT_CARDS.map((card) => {
+              const isSignedCard = card.key === "signed";
+              const valueClassName = cn(
+                "text-3xl md:text-4xl font-extrabold tabular-nums leading-none",
+                card.highlight === "signed" && "text-[#2F6FED]",
+                card.highlight === "gained" && "text-[#16A34A]",
+                card.highlight === "disq" && "text-[#DC2626]",
+                !card.highlight && "text-[#0f172a]",
+              );
+              const comparedValue = comparisonAggregates?.[card.key];
+              const cardContent = (
                 <div
+                  key={card.key}
+                  role={isSignedCard ? "button" : undefined}
+                  tabIndex={isSignedCard ? 0 : undefined}
+                  aria-label={isSignedCard ? "Detalhar assinados por origem" : undefined}
+                  aria-haspopup={isSignedCard ? "dialog" : undefined}
+                  onClick={isSignedCard
+                    ? () => setSignedOriginPopoverOpen((open) => !open)
+                    : undefined}
+                  onKeyDown={isSignedCard ? (event) => {
+                    if (
+                      event.target !== event.currentTarget ||
+                      (event.key !== "Enter" && event.key !== " ")
+                    ) return;
+                    event.preventDefault();
+                    setSignedOriginPopoverOpen((open) => !open);
+                  } : undefined}
                   className={cn(
-                    "text-3xl md:text-4xl font-extrabold mt-2 tabular-nums leading-none",
-                    card.highlight === "signed" && "text-[#2F6FED]",
-                    card.highlight === "gained" && "text-[#16A34A]",
-                    card.highlight === "disq" && "text-[#DC2626]",
-                    !card.highlight && "text-[#0f172a]",
+                    "card relative flex min-h-[110px] flex-col justify-between px-4 pt-4 md:px-5 md:pt-5",
+                    hasComparison
+                      ? "min-h-[140px] pb-12 md:pb-12"
+                      : "pb-4 md:pb-5",
+                    isSignedCard && "cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2F6FED]",
                   )}
                 >
-                  {formatInt(aggregates[card.key])}
+                  <div className="text-xs md:text-sm text-[#64748b] font-medium leading-tight min-h-[28px]">
+                    {getCardLabel(card)}
+                  </div>
+                  <div className="mt-2 min-w-0 w-full">
+                    {isSignedCard ? (
+                      <span className={cn(valueClassName, "inline-flex max-w-full items-center gap-1.5 whitespace-nowrap tracking-tight")}>
+                        {formatInt(aggregates[card.key])}
+                        <Info size={15} aria-hidden="true" />
+                      </span>
+                    ) : (
+                      <span className={cn(valueClassName, "whitespace-nowrap tracking-tight")}>
+                        {formatInt(aggregates[card.key])}
+                      </span>
+                    )}
+                  </div>
+                  {hasComparison && comparedValue != null && (
+                    <div className="absolute bottom-3 right-4">
+                      <ComparisonDelta
+                        current={aggregates[card.key]}
+                        compared={comparedValue}
+                        currentLabel={currentPeriodLabel}
+                        comparedLabel={comparedPeriodDetailLabel}
+                      />
+                    </div>
+                  )}
                 </div>
-              </div>
-            ))}
+              );
+
+              if (!isSignedCard) return cardContent;
+
+              return (
+                <Popover
+                  key={card.key}
+                  open={signedOriginPopoverOpen}
+                  onOpenChange={setSignedOriginPopoverOpen}
+                >
+                  <PopoverAnchor asChild>{cardContent}</PopoverAnchor>
+                  <PopoverContent align="start" className="w-72 p-3 text-xs">
+                    <p className="mb-2 font-semibold text-slate-800">
+                      Origem dos assinados · {currentPeriodLabel}
+                    </p>
+                    {discadorSignedLoading ? (
+                      <p className="text-slate-500">Carregando dados da Discadora…</p>
+                    ) : discadorSignedError ? (
+                      <div className="space-y-2 text-red-700">
+                        <p>Não foi possível carregar a quantidade da Discadora.</p>
+                        <p className="text-[11px]">{discadorSignedError}</p>
+                        <button
+                          type="button"
+                          onClick={() => void reloadData()}
+                          className="font-semibold underline underline-offset-2"
+                        >
+                          Tentar novamente
+                        </button>
+                      </div>
+                    ) : discadorSigned == null ? (
+                      <p className="text-slate-500">Os dados da Discadora ainda não estão disponíveis.</p>
+                    ) : (
+                      <>
+                        <div className="flex items-center justify-between gap-3">
+                          <span className="text-slate-500">Discadora</span>
+                          <strong className="tabular-nums text-slate-900">
+                            {formatInt(discadorSigned)}
+                          </strong>
+                        </div>
+                        <div className="mt-1 flex items-center justify-between gap-3">
+                          <span className="text-slate-500">Outros ambientes</span>
+                          <strong className="tabular-nums text-slate-900">
+                            {formatInt(aggregates.signed - discadorSigned)}
+                          </strong>
+                        </div>
+                        <div className="mt-2 flex items-center justify-between gap-3 border-t border-slate-200 pt-2">
+                          <span className="font-semibold text-slate-700">Total do funil</span>
+                          <strong className="tabular-nums text-slate-900">
+                            {formatInt(aggregates.signed)}
+                          </strong>
+                        </div>
+                        {discadorSigned > aggregates.signed && (
+                          <p className="mt-2 text-[11px] leading-snug text-amber-700">
+                            A Discadora supera o total do funil; a diferença entre as fontes é exibida para conferência.
+                          </p>
+                        )}
+                      </>
+                    )}
+                  </PopoverContent>
+                </Popover>
+              );
+            })}
           </div>
         </div>
 
