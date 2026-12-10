@@ -14,7 +14,7 @@ export async function requestPasswordReset(email: string) {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ email }),
-    credentials: 'include', // ✅ garante envio do cookie de sessão
+    credentials: 'include',
   });
   return handleResponse(response, 'Erro ao enviar código de recuperação.');
 }
