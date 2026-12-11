@@ -364,7 +364,7 @@ export function getEffectiveAccessLevel(user?: User | null): Level {
 }
 
 // ─────────────────────────────────────────────────────────────
-//  FULL_ACCESS — colaboradores liberados a ver AS DEMAIS
+// FULL_ACCESS — colaboradores liberados a ver AS DEMAIS
 // PÁGINAS (Home, Ranking, etc.) com as permissões e filtros do
 // NÍVEL BASE. O Suporte continua no nível efetivo.
 // ─────────────────────────────────────────────────────────────
@@ -373,6 +373,7 @@ export const FULL_ACCESS_EMAILS: readonly string[] = [
   'bianca.ferreira@madmbrasil.com.br',
   'irene.silva@madmbrasil.com.br',
   'bruno.cruz@madmbrasil.com.br',
+  'alexandre.lopes@madmbrasil.com.br',
 ];
 const FULL_ACCESS_EMAILS_SET = new Set(FULL_ACCESS_EMAILS.map(normalize));
 

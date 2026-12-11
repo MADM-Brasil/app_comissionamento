@@ -34,7 +34,7 @@ export async function resetPassword(resetToken: string, newPassword: string) {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ resetToken, newPassword }),
-    credentials: 'include', // ✅ garante envio do cookie de sessão
+    credentials: 'include', 
   });
   return handleResponse(response, 'Erro ao redefinir senha.');
 }
