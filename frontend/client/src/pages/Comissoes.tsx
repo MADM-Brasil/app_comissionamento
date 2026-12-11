@@ -469,21 +469,28 @@ function extractSupervisorMonthlyCampaignBands(
   return bands;
 }
 
+// Retorna a faixa em que o valor está ou, quando ele ultrapassa o limite
+// superior configurado, a última faixa cujo mínimo já foi alcançado.
+function findAchievedTier(
+  faixas: CampGanhosFaixa[],
+  ganhos: number,
+): CampGanhosFaixa | undefined {
+  const value = Math.max(0, Number(ganhos) || 0);
+  const orderedBands = [...faixas].sort((a, b) => a.faixa_min - b.faixa_min);
+  const exact = orderedBands.find(
+    (f) => value >= f.faixa_min && value <= (f.faixa_max ?? Infinity),
+  );
+
+  return exact ?? orderedBands.filter((f) => value >= f.faixa_min).at(-1);
+}
+
 function calcFaixaValue(faixas: CampGanhosFaixa[], ganhos: number): number {
-  const value = Number(ganhos) || 0;
-  if (!faixas.length) return 0;
-  for (const f of faixas) {
-    const max = f.faixa_max == null ? Infinity : f.faixa_max;
-    if (value >= f.faixa_min && value <= max) return f.valor_comissao;
-  }
-  return 0;
+  return findAchievedTier(faixas, ganhos)?.valor_comissao ?? 0;
 }
 
 function getTierProgress(faixas: CampGanhosFaixa[], ganhos: number) {
   const currentGains = Math.max(0, Number(ganhos) || 0);
-  const current = faixas.find(
-    (f) => currentGains >= f.faixa_min && currentGains <= (f.faixa_max ?? Infinity),
-  );
+  const current = findAchievedTier(faixas, currentGains);
   const next = faixas.find((f) => f.faixa_min > currentGains);
   const target = next?.faixa_min ?? current?.faixa_max ?? faixas[0]?.faixa_min ?? 0;
   const progress = next
@@ -693,16 +700,9 @@ function computeNextTierInfo(
 
   const currentGains = relevantDays.reduce((s, d) => s + (Number(d.ganhos) || 0), 0);
 
-  let currentValue = 0;
-  let currentMin = 0;
-  for (const f of faixas) {
-    const max = f.faixa_max == null ? Infinity : f.faixa_max;
-    if (currentGains >= f.faixa_min && currentGains <= max) {
-      currentValue = f.valor_comissao;
-      currentMin = f.faixa_min;
-      break;
-    }
-  }
+  const currentTier = findAchievedTier(faixas, currentGains);
+  const currentValue = currentTier?.valor_comissao ?? 0;
+  const currentMin = currentTier?.faixa_min ?? 0;
 
   let nextMin = 0;
   let nextValue = 0;
