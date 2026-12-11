@@ -15,10 +15,10 @@ import teamsNotificador from '../suporte/teams_notificacoes.js';
 
 // ── Configuração ────────────────────────────────────────────────────
 const LOCK_KEY = 854730;
-const MAX_ATTEMPTS              = Number(process.env.LINKHUB_MAX_ATTEMPTS     || 3);
-const PROCESSING_LEASE_MINUTES  = Number(process.env.LINKHUB_LEASE_MINUTES    || 15);
-const POLL_INTERVAL_MS          = Number(process.env.LINKHUB_POLL_MS          || 5_000);
-const BATCH_SIZE                = Number(process.env.LINKHUB_BATCH            || 3);
+const MAX_ATTEMPTS              = Number(process.env.LINKHUB_MAX_ATTEMPTS      || 3);
+const PROCESSING_LEASE_MINUTES  = Number(process.env.LINKHUB_LEASE_MINUTES     || 15);
+const POLL_INTERVAL_MS          = Number(process.env.LINKHUB_POLL_MS           || 5_000);
+const BATCH_SIZE                = Number(process.env.LINKHUB_BATCH             || 3);
 
 let isProcessing = false;
 let timer = null;
@@ -44,6 +44,8 @@ const RULE_LABELS = Object.freeze({
     'Responsável alterado; pipeline e etapa preservados.',
   moved_from_base_leads:
     'Card movido da Base de Leads para o destino, motivo da perda limpo.',
+  moved_from_allowed_stage:
+    'Card com responsável informado movido de uma etapa permitida para Em Contato.',
   reassigned_in_closer:
     'Responsável alterado no Closer, pipeline e etapa preservados.',
   reassigned_in_quinquenio:
@@ -65,7 +67,7 @@ function isRetryableError(error) {
   );
   if (status) return status === 429 || status >= 500;
   const normalizedMessage = message.toLowerCase();
-  return ![ 
+  return ![
     'não encontrado', 'nao encontrado', 'não permitida', 'nao permitida',
     'inválido', 'invalido', 'outra conta', 'mudou desde', 'mudou após',
     'sem acesso', 'própria equipe', 'propria equipe', 'somente supervisores',
@@ -136,6 +138,14 @@ function resolveRuleLabel(resultData) {
     return {
       regra: 'reactivated_from_disqualified',
       mensagem: RULE_LABELS.reactivated_from_disqualified,
+    };
+  }
+  // Deve vir antes de ownerOnly: uma movimentação de etapa permitida não
+  // pode ser registrada como simples alteração de responsável.
+  if (Boolean(resultData?.movedFromAllowedStage)) {
+    return {
+      regra: 'moved_from_allowed_stage',
+      mensagem: RULE_LABELS.moved_from_allowed_stage,
     };
   }
   if (Boolean(resultData?.ownerOnly)) {
@@ -282,6 +292,7 @@ async function markSuccess(client, ticket, resultData) {
       pipeline: resultData.pipeline || null,
       stage: resultData.stage || null,
       movedFromBaseLeads: movedFromBase,
+      movedFromAllowedStage: Boolean(resultData.movedFromAllowedStage),
       previousDealOwnerId: resultData.previousDealOwnerId || null,
       previousPipeline: resultData.previousPipeline || null,
       previousStage: resultData.previousStage || null,
