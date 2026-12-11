@@ -121,7 +121,7 @@ interface MovementItem {
   };
 }
 
-interface ReportItem {
+interface ReportItem extends TicketSuporte {
   id: string;
   id_ticket_suporte: number;
   data: string;
@@ -193,6 +193,7 @@ interface TicketSuporte {
   atualizado_em?: string | null;
   concluido_em?: string | null;
   arquivos?: AnexoReporte[];
+  revisoes_solicitadas?: number;
 }
 
 interface AnexoReporte {
@@ -2395,12 +2396,7 @@ function ReportarTab() {
   const [reviewError, setReviewError] = useState<string | null>(null);
   const [savingReview, setSavingReview] = useState(false);
 
-  const [editingTicket, setEditingTicket] = useState<ReportItem | null>(null);
-  const [editForm, setEditForm] = useState<{ status: ReportItem["status"]; observacao_sales_ops: string }>({
-    status: "ENVIADO",
-    observacao_sales_ops: "",
-  });
-  const [saving, setSaving] = useState(false);
+  const [detalheReportId, setDetalheReportId] = useState<string | null>(null);
 
   const loadUserReports = useCallback(async (showLoading = true) => {
     if (!currentUser?.email) {
@@ -2418,6 +2414,7 @@ function ReportarTab() {
       const data = await safeJson(res);
       if (data.success && Array.isArray(data.data)) {
         const mapped: ReportItem[] = data.data.map((ticket: any) => ({
+          ...ticket,
           id: `REP_${ticket.id_ticket_suporte}`,
           id_ticket_suporte: Number(ticket.id_ticket_suporte),
           data: ticket.criado_em,
@@ -2586,45 +2583,6 @@ function ReportarTab() {
     }
   };
 
-  const openEditModal = (ticket: ReportItem) => {
-    setEditingTicket(ticket);
-    setEditForm({ status: ticket.status, observacao_sales_ops: ticket.observacao_sales_ops || "" });
-  };
-
-  const closeEditModal = () => {
-    setEditingTicket(null);
-    setEditForm({ status: "ENVIADO", observacao_sales_ops: "" });
-  };
-
-  const saveEdit = async () => {
-    if (!editingTicket) return;
-    setSaving(true);
-    try {
-      const res = await fetch(`${API_BASE}/suporte/tickets-suporte/${editingTicket.id_ticket_suporte}`, {
-        method: "PATCH",
-        headers: getCsrfHeaders(),
-        credentials: "include",
-        body: JSON.stringify(editForm),
-      });
-      const data = await safeJson(res);
-      if (!res.ok) throw new Error(data.error || "Erro ao atualizar");
-
-      setReports((prev) =>
-        prev.map((r) =>
-          r.id === editingTicket.id
-            ? { ...r, status: editForm.status, observacao_sales_ops: editForm.observacao_sales_ops }
-            : r,
-        ),
-      );
-      setMessage({ text: "Reporte atualizado com sucesso.", type: "success" });
-      closeEditModal();
-    } catch (err: any) {
-      setMessage({ text: err.message, type: "error" });
-    } finally {
-      setSaving(false);
-    }
-  };
-
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!titulo.trim()) {
@@ -2751,21 +2709,7 @@ function ReportarTab() {
   });
   const statusOptions = ["todos", "ENVIADO", "SUSPEITO", "CONCLUÍDO", "ERRO", "BLOQUEADO", "ANALISE", "REVISÃO", "CANCELADO"];
 
-  const viewDetails = (report: ReportItem) => {
-    const statusLabel = getStatusInfo(report.status).label;
-    const dataFormatada = new Date(report.data).toLocaleString("pt-BR");
-    const detalhes = `
-Título: ${report.titulo}
-Assunto: ${report.assunto}
-Solicitante: ${report.solicitante || "Não informado"}
-Equipe: ${report.equipe || "Não informada"}
-Data de criação: ${dataFormatada}
-Status: ${statusLabel}
-${report.descricao ? `\nDescrição:\n${report.descricao}` : ""}
-${report.observacao_sales_ops ? `\nObs. Comercial:\n${report.observacao_sales_ops}` : ""}
-`.trim();
-    alert(detalhes);
-  };
+  const viewDetails = (report: ReportItem) => setDetalheReportId(report.id);
 
   return (
     <div className="space-y-6 animate-fade-in-up">
@@ -2999,16 +2943,7 @@ ${report.observacao_sales_ops ? `\nObs. Comercial:\n${report.observacao_sales_op
                               <Ban className="w-3.5 h-3.5" /> Cancelar
                             </button>
                           )}
-                          {isCoordOrAdmin && (
-                            <button
-                              type="button"
-                              onClick={() => openEditModal(r)}
-                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md text-xs font-semibold transition-colors whitespace-nowrap bg-[#0f172a] text-white hover:bg-[#1e293b]"
-                              title="Editar status e observação (SalesOps/Coordenador)"
-                            >
-                              <Save className="w-3.5 h-3.5" /> Status
-                            </button>
-                          )}
+
                         </div>
                       </td>
                     </tr>
@@ -3116,43 +3051,10 @@ ${report.observacao_sales_ops ? `\nObs. Comercial:\n${report.observacao_sales_op
         </div>
       </EditModal>
 
-      <EditModal
-        isOpen={editingTicket !== null}
-        onClose={closeEditModal}
-        title={`Editar Reporte #${editingTicket?.id_ticket_suporte || ""}`}
-        onSave={saveEdit}
-        saving={saving}
-      >
-        <div>
-          <label className="block text-sm font-medium text-[#0f172a] mb-2">Status</label>
-          <select
-            value={editForm.status}
-            onChange={(e) =>
-              setEditForm((prev) => ({ ...prev, status: e.target.value as ReportItem["status"] }))
-            }
-            className="w-full px-3 py-2 border border-[#e2e8f0] rounded-lg text-sm"
-          >
-            <option value="ENVIADO">Enviado</option>
-            <option value="SUSPEITO">Suspeito</option>
-            <option value="CONCLUÍDO">Concluído</option>
-            <option value="ERRO">Erro</option>
-            <option value="BLOQUEADO">Bloqueado</option>
-            <option value="ANALISE">Análise</option>
-            <option value="REVISÃO">Revisão</option>
-            <option value="CANCELADO">Cancelado</option>
-          </select>
-        </div>
-        <div>
-          <label className="block text-sm font-medium text-[#0f172a] mb-2">Observação SalesOps</label>
-          <textarea
-            value={editForm.observacao_sales_ops}
-            onChange={(e) => setEditForm((prev) => ({ ...prev, observacao_sales_ops: e.target.value }))}
-            rows={5}
-            className="w-full px-3 py-2 border border-[#e2e8f0] rounded-lg text-sm resize-none"
-            placeholder="Digite a observação..."
-          />
-        </div>
-      </EditModal>
+      <ReporteDetalhesModal
+        ticket={reports.find((report) => report.id === detalheReportId) ?? null}
+        onClose={() => setDetalheReportId(null)}
+      />
     </div>
   );
 }
@@ -4490,7 +4392,7 @@ function ReportesSuporteTab() {
 
 
 // ---------------------------------------------------------------------
-// Detalhes do reporte (Visão SalesOps › Reportes)
+// Detalhes do reporte (Meus Reportes e Visão SalesOps › Reportes)
 // ---------------------------------------------------------------------
 function anexoHref(ticketId: number, indice: number, download = false) {
   return `${API_BASE}/suporte/tickets-suporte/${ticketId}/anexos/${indice}${download ? "?download=1" : ""}`;
@@ -4518,7 +4420,7 @@ function ReporteDetalhesConteudo({ ticket, compacto = false }: { ticket: TicketS
   const anexos = ticket.arquivos ?? [];
   const statusInfo = getStatusInfo(ticket.status || "ENVIADO");
   return (
-    <div className="space-y-4">
+    <div className="space-y-5 min-w-0 break-words">
       {!compacto && (
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm">
           <div><span className="text-[#64748b]">Solicitante:</span> <strong>{ticket.solicitante_nome || "—"}</strong></div>
@@ -4530,6 +4432,9 @@ function ReporteDetalhesConteudo({ ticket, compacto = false }: { ticket: TicketS
           </div>
           <div><span className="text-[#64748b]">Aberto em:</span> {formatarDataHora(ticket.criado_em)}</div>
           <div><span className="text-[#64748b]">Atualizado em:</span> {formatarDataHora(ticket.atualizado_em)}</div>
+          {ticket.categoria && <div><span className="text-muted-foreground">Categoria:</span> {ticket.categoria}</div>}
+          {ticket.prioridade && <div><span className="text-muted-foreground">Prioridade:</span> {ticket.prioridade}</div>}
+          <div><span className="text-muted-foreground">Revisões solicitadas:</span> {ticket.revisoes_solicitadas ?? 0}</div>
           {ticket.concluido_em && (
             <div><span className="text-[#64748b]">Concluído em:</span> {formatarDataHora(ticket.concluido_em)}</div>
           )}
@@ -4613,30 +4518,75 @@ function ReporteDetalhesModal({
 }: {
   ticket: TicketSuporte | null;
   onClose: () => void;
-  onEditar: (ticket: TicketSuporte) => void;
+  onEditar?: (ticket: TicketSuporte) => void;
 }) {
+  const modalRef = useRef<HTMLDivElement>(null);
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
+  const ticketId = ticket?.id_ticket_suporte;
+
+  useEffect(() => {
+    if (ticketId == null) return;
+    const previousFocus = document.activeElement;
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    const modal = modalRef.current;
+    modal?.focus();
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        closeRef.current();
+      }
+      if (event.key !== "Tab" || !modal) return;
+      const focusable = Array.from(modal.querySelectorAll<HTMLElement>(
+        'button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex="0"]',
+      ));
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (!first || !last) {
+        event.preventDefault();
+        modal.focus();
+      } else if (event.shiftKey && (document.activeElement === first || document.activeElement === modal)) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && (document.activeElement === last || document.activeElement === modal)) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("keydown", handleKeyDown);
+      document.body.style.overflow = previousOverflow;
+      if (previousFocus instanceof HTMLElement && previousFocus.isConnected) previousFocus.focus();
+    };
+  }, [ticketId]);
+
   if (!ticket) return null;
   return (
-    <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4" onClick={onClose}>
-      <div className="bg-white rounded-xl shadow-2xl w-full max-w-3xl p-6 max-h-[90vh] overflow-y-auto" onClick={(e) => e.stopPropagation()}>
-        <div className="flex justify-between items-center mb-4">
-          <h3 className="text-lg font-bold text-[#0f172a]">Reporte #{ticket.id_ticket_suporte}</h3>
-          <button onClick={onClose} className="text-gray-500 hover:text-gray-700">
+    <div className="fixed inset-0 bg-foreground/50 backdrop-blur-sm flex items-center justify-center z-50 p-3 sm:p-6" onClick={onClose}>
+      <div ref={modalRef} role="dialog" aria-modal="true" aria-labelledby="reporte-detalhes-titulo" tabIndex={-1} className="bg-background text-foreground rounded-lg shadow-2xl w-full max-w-3xl max-h-[90dvh] overflow-y-auto outline-none" onClick={(e) => e.stopPropagation()}>
+        <div className="flex justify-between items-start gap-4 border-b border-border p-4 sm:p-6">
+          <div className="min-w-0">
+            <p className="text-xs font-medium text-muted-foreground mb-1">Reporte #{ticket.id_ticket_suporte}</p>
+            <h3 id="reporte-detalhes-titulo" className="text-lg font-bold break-words">{ticket.titulo || ticket.assunto || "Detalhes do caso"}</h3>
+          </div>
+          <button type="button" onClick={onClose} aria-label="Fechar detalhes do caso" className="shrink-0 rounded-md p-2 text-muted-foreground hover:bg-muted hover:text-foreground">
             <X className="w-5 h-5" />
           </button>
         </div>
-        <ReporteDetalhesConteudo ticket={ticket} />
-        <div className="flex justify-end gap-3 mt-6">
+        <div className="p-4 sm:p-6"><ReporteDetalhesConteudo ticket={ticket} /></div>
+        <div className="flex justify-end gap-3 border-t border-border p-4 sm:px-6">
           <button type="button" onClick={onClose} className="px-4 py-2 border border-[#e2e8f0] rounded-lg text-sm font-medium text-[#475569] hover:bg-[#f1f5f9]">
             Fechar
           </button>
-          <button
+          {onEditar && <button
             type="button"
             onClick={() => onEditar(ticket)}
             className="px-4 py-2 bg-[#2F6FED] text-white rounded-lg text-sm font-medium flex items-center gap-2 hover:bg-[#2F6FED]/90"
           >
             <Edit2 className="w-4 h-4" /> Editar
-          </button>
+          </button>}
         </div>
       </div>
     </div>
