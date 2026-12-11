@@ -134,6 +134,7 @@ interface ReportItem {
   status: ReportStatus;
   observacao_sales_ops: string;
   ultimaAtualizacao: string;
+  revisoesSolicitadas: number;
 }
 
 interface TicketMovimentacao {
@@ -172,6 +173,8 @@ interface JuridicoMovementHistoryItem {
   etapabloqueada: string | null;
   message: string;
   createdAt: string;
+  solicitanteNome?: string | null;
+  solicitanteEmail?: string | null;
 }
 
 interface TicketSuporte {
@@ -655,6 +658,12 @@ function MovimentacaoJuridicoTab() {
   const [historyError, setHistoryError] = useState<string | null>(null);
   const [historyPage, setHistoryPage] = useState(1);
   const [historyHasMore, setHistoryHasMore] = useState(false);
+  const [filterDataInicio, setFilterDataInicio] = useState(getTodayString());
+  const [filterDataFim, setFilterDataFim] = useState(getTodayString());
+  const filteredHistory = useMemo(
+    () => history.filter((item) => isWithinDateRange(item.createdAt, filterDataInicio, filterDataFim)),
+    [history, filterDataInicio, filterDataFim],
+  );
   const [feedback, setFeedback] = useState<{
     type: "success" | "blocked" | "error";
     message: string;
@@ -817,6 +826,10 @@ function MovimentacaoJuridicoTab() {
       <div className="card p-5">
         <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-lg font-bold text-[#0f172a]">Histórico</h2>
+          <div className="flex flex-wrap items-center gap-2">
+          <input type="date" value={filterDataInicio} onChange={(e) => setFilterDataInicio(e.target.value)} className="px-2 py-1 border border-[#e2e8f0] rounded text-sm" title="Data inicial" />
+          <span className="text-sm text-[#64748b]">até</span>
+          <input type="date" value={filterDataFim} onChange={(e) => setFilterDataFim(e.target.value)} className="px-2 py-1 border border-[#e2e8f0] rounded text-sm" title="Data final" />
           <button
             type="button"
             onClick={() => void loadHistory()}
@@ -827,6 +840,7 @@ function MovimentacaoJuridicoTab() {
             <RefreshCw className={cn("h-3 w-3", historyLoading && "animate-spin")} />
             Atualizar
           </button>
+          </div>
         </div>
 
         {historyError && (
@@ -839,9 +853,9 @@ function MovimentacaoJuridicoTab() {
           <div className="flex justify-center py-8">
             <Loader2 className="h-6 w-6 animate-spin text-[#2F6FED]" />
           </div>
-        ) : history.length === 0 ? (
+        ) : filteredHistory.length === 0 ? (
           <p className="py-8 text-center text-sm text-[#64748b]">
-            Nenhuma movimentação jurídica registrada.
+            {history.length === 0 ? "Nenhuma movimentação jurídica registrada." : "Nenhuma movimentação jurídica no período selecionado."}
           </p>
         ) : (
           <div className="overflow-x-auto">
@@ -855,7 +869,7 @@ function MovimentacaoJuridicoTab() {
                 </tr>
               </thead>
               <tbody>
-                {history.map((item) => {
+                {filteredHistory.map((item) => {
                   const isBlocked = item.status === "bloqueado";
                   const isError = item.status === "erro";
                   const statusLabel = item.status === "movimentado"
@@ -2376,6 +2390,10 @@ function ReportarTab() {
     assunto: "",
     descricao: "",
   });
+  const [reviewingReport, setReviewingReport] = useState<ReportItem | null>(null);
+  const [reviewDescription, setReviewDescription] = useState("");
+  const [reviewError, setReviewError] = useState<string | null>(null);
+  const [savingReview, setSavingReview] = useState(false);
 
   const [editingTicket, setEditingTicket] = useState<ReportItem | null>(null);
   const [editForm, setEditForm] = useState<{ status: ReportItem["status"]; observacao_sales_ops: string }>({
@@ -2412,6 +2430,7 @@ function ReportarTab() {
           status: (ticket.status || "ENVIADO") as ReportStatus,
           observacao_sales_ops: ticket.observacao_sales_ops || "",
           ultimaAtualizacao: ticket.atualizado_em || ticket.criado_em,
+          revisoesSolicitadas: Number(ticket.revisoes_solicitadas) || 0,
         }));
         setReports(mapped);
       } else {
@@ -2464,6 +2483,52 @@ function ReportarTab() {
   const closeEditReportData = () => {
     setEditingReportData(null);
     setEditReportForm({ titulo: "", assunto: "", descricao: "" });
+  };
+
+  const openReviewModal = (report: ReportItem) => {
+    setReviewingReport(report);
+    setReviewDescription("");
+    setReviewError(null);
+  };
+
+  const closeReviewModal = () => {
+    setReviewingReport(null);
+    setReviewDescription("");
+    setReviewError(null);
+  };
+
+  const submitReviewRequest = async () => {
+    if (!reviewingReport) return;
+    const description = reviewDescription.trim();
+    if (!description) {
+      setReviewError("A descrição da revisão é obrigatória.");
+      return;
+    }
+
+    setSavingReview(true);
+    try {
+      const res = await fetch(
+        `${API_BASE}/suporte/tickets-suporte/${reviewingReport.id_ticket_suporte}/revisao`,
+        {
+          method: "POST",
+          headers: getCsrfHeaders(),
+          credentials: "include",
+          body: JSON.stringify({ descricao: description }),
+        },
+      );
+      const data = await safeJson(res);
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || "Não foi possível solicitar a revisão.");
+      }
+
+      closeReviewModal();
+      await loadUserReports(false);
+      setMessage({ text: "Revisão solicitada e notificada no Teams.", type: "success" });
+    } catch (err: any) {
+      setReviewError(err.message || "Erro ao solicitar revisão.");
+    } finally {
+      setSavingReview(false);
+    }
   };
 
   const saveEditReportData = async () => {
@@ -2877,6 +2942,9 @@ ${report.observacao_sales_ops ? `\nObs. Comercial:\n${report.observacao_sales_op
                   const info = getStatusInfo(r.status);
                   const canCancel = r.status === "ENVIADO" || r.status === "REVISÃO";
                   const habilitadoEdicaoDados = podeEditarItemReporte(r);
+                  const podeSolicitarRevisao =
+                    (isSupervisor || isCoordOrAdmin) &&
+                    normalizeStatus(r.status) === "concluido";
                   return (
                     <tr key={r.id}>
                       <td className="whitespace-nowrap">{new Date(r.data).toLocaleString("pt-BR")}</td>
@@ -2893,41 +2961,52 @@ ${report.observacao_sales_ops ? `\nObs. Comercial:\n${report.observacao_sales_op
                         </span>
                       </td>
                       <td>
-                        <div className="flex items-center gap-2">
-                          <button type="button" onClick={() => viewDetails(r)} className="text-[#2F6FED] hover:text-[#2F6FED]/80" title="Ver detalhes">
-                            <Eye className="w-4 h-4" />
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <button type="button" onClick={() => viewDetails(r)} className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md text-xs font-semibold transition-colors whitespace-nowrap bg-[#eff6ff] text-[#2F6FED] hover:bg-[#dbeafe]" title="Ver detalhes">
+                            <Eye className="w-3.5 h-3.5" /> Detalhes
                           </button>
                           {podeEditarDadosReporte &&
                             (habilitadoEdicaoDados ? (
                               <button
                                 type="button"
                                 onClick={() => openEditReportData(r)}
-                                className="text-[#2F6FED] hover:text-[#1d4ed8]"
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md text-xs font-semibold transition-colors whitespace-nowrap bg-[#eff6ff] text-[#2F6FED] hover:bg-[#dbeafe]"
                                 title="Editar dados do reporte (título, assunto, descrição)"
                               >
-                                <Edit2 className="w-4 h-4" />
+                                <Edit2 className="w-3.5 h-3.5" /> Editar
                               </button>
                             ) : (
                               <span
-                                className="inline-flex items-center text-[#94a3b8]"
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md text-xs font-semibold transition-colors whitespace-nowrap bg-gray-50 text-[#94a3b8] cursor-not-allowed"
                                 title="Edição bloqueada para este status (concluído, bloqueado ou cancelado)"
                               >
-                                <Lock className="w-4 h-4" />
+                                <Lock className="w-3.5 h-3.5" /> Bloqueado
                               </span>
                             ))}
+                          {podeSolicitarRevisao && (
+                            <button
+                              type="button"
+                              onClick={() => openReviewModal(r)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md text-xs font-semibold transition-colors whitespace-nowrap bg-purple-50 text-purple-700 border border-purple-200 hover:bg-purple-100 disabled:cursor-not-allowed disabled:opacity-40"
+                              title={`Solicitar revisão (${r.revisoesSolicitadas} solicitações anteriores)`}
+                              aria-label={`Solicitar revisão do reporte ${r.id_ticket_suporte}`}
+                            >
+                              <RotateCcw className="w-3.5 h-3.5" /> Revisão
+                            </button>
+                          )}
                           {canCancel && !isJuridico && (
-                            <button type="button" onClick={() => cancelRequest(r.id)} className="text-red-500 hover:text-red-700" title="Cancelar solicitação">
-                              <Ban className="w-4 h-4" />
+                            <button type="button" onClick={() => cancelRequest(r.id)} className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md text-xs font-semibold transition-colors whitespace-nowrap bg-red-50 text-red-600 border border-red-200 hover:bg-red-100" title="Cancelar solicitação">
+                              <Ban className="w-3.5 h-3.5" /> Cancelar
                             </button>
                           )}
                           {isCoordOrAdmin && (
                             <button
                               type="button"
                               onClick={() => openEditModal(r)}
-                              className="text-[#64748b] hover:text-[#0f172a]"
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md text-xs font-semibold transition-colors whitespace-nowrap bg-[#0f172a] text-white hover:bg-[#1e293b]"
                               title="Editar status e observação (SalesOps/Coordenador)"
                             >
-                              <Save className="w-4 h-4" />
+                              <Save className="w-3.5 h-3.5" /> Status
                             </button>
                           )}
                         </div>
@@ -2992,6 +3071,52 @@ ${report.observacao_sales_ops ? `\nObs. Comercial:\n${report.observacao_sales_op
       </EditModal>
 
       <EditModal
+        isOpen={reviewingReport !== null}
+        onClose={closeReviewModal}
+        title={`Solicitar revisão do reporte #${reviewingReport?.id_ticket_suporte ?? ""}`}
+        onSave={submitReviewRequest}
+        saving={savingReview}
+        saveLabel="Solicitar revisão"
+      >
+        <div className="space-y-3">
+          <div className="rounded-md border border-purple-200 bg-purple-50 px-3 py-2 text-xs text-purple-800">
+            A descrição atual será mantida. A nova descrição será acrescentada ao reporte.
+            Solicitações anteriores: {reviewingReport?.revisoesSolicitadas ?? 0}.
+          </div>
+          <details className="rounded-md border border-[#e2e8f0] px-3 py-2">
+            <summary className="cursor-pointer text-sm font-medium text-[#475569]">
+              Ver descrição atual
+            </summary>
+            <p className="mt-2 whitespace-pre-wrap break-words text-sm text-[#64748b]">
+              {reviewingReport?.descricao || "Sem descrição anterior."}
+            </p>
+          </details>
+          <div>
+            <label htmlFor="review-description" className="mb-1 block text-sm font-medium text-[#0f172a]">
+              Nova descrição da revisão <span className="text-red-600">*</span>
+            </label>
+            <textarea
+              id="review-description"
+              value={reviewDescription}
+              onChange={(event) => {
+                setReviewDescription(event.target.value);
+                setReviewError(null);
+              }}
+              rows={5}
+              maxLength={50000}
+              required
+              aria-invalid={!!reviewError}
+              className="w-full resize-y rounded-lg border border-[#e2e8f0] px-3 py-2 text-sm focus:border-[#2F6FED] focus:outline-none focus:ring-1 focus:ring-[#2F6FED]"
+              placeholder="Descreva o motivo da revisão..."
+            />
+            {reviewError && (
+              <p className="mt-1 text-sm text-red-600" role="alert">{reviewError}</p>
+            )}
+          </div>
+        </div>
+      </EditModal>
+
+      <EditModal
         isOpen={editingTicket !== null}
         onClose={closeEditModal}
         title={`Editar Reporte #${editingTicket?.id_ticket_suporte || ""}`}
@@ -3036,13 +3161,14 @@ ${report.observacao_sales_ops ? `\nObs. Comercial:\n${report.observacao_sales_op
 // SalesOps (abas)
 // =====================================================================
 function SalesOpsTab() {
-  const [subTab, setSubTab] = useState<"movimentacoes" | "reportes">("reportes");
+  const [subTab, setSubTab] = useState<"movimentacoes" | "reportes" | "juridico">("reportes");
   return (
     <div className="space-y-4">
       <div className="flex gap-2 border-b border-[#e2e8f0] pb-2">
         {[
           { id: "reportes", label: "Reportes" },
           { id: "movimentacoes", label: "Movimentações" },
+          { id: "juridico", label: "Movi. Jurídico" },
         ].map((tab) => (
           <button
             key={tab.id}
@@ -3056,6 +3182,200 @@ function SalesOpsTab() {
       </div>
       {subTab === "movimentacoes" && <MovimentacoesSuporteTab />}
       {subTab === "reportes" && <ReportesSuporteTab />}
+      {subTab === "juridico" && <MovimentacoesJuridicoSalesOpsTab />}
+    </div>
+  );
+}
+
+// =====================================================================
+// SalesOps - Movimentações do time Jurídico
+// =====================================================================
+function getJuridicoStatusLabel(item: JuridicoMovementHistoryItem): string {
+  if (item.status === "movimentado") return "Movimentado";
+  if (item.status === "processando") return "Processando";
+  if (item.status === "bloqueado") return "Bloqueado";
+  if (item.status === "erro") return "Erro";
+  return item.ticketStatus || item.status;
+}
+
+function MovimentacoesJuridicoSalesOpsTab() {
+  const [items, setItems] = useState<JuridicoMovementHistoryItem[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [filterDataInicio, setFilterDataInicio] = useState(getTodayString());
+  const [filterDataFim, setFilterDataFim] = useState(getTodayString());
+
+  const loadAll = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const all: JuridicoMovementHistoryItem[] = [];
+      let page = 1;
+      let hasMore = true;
+      // Busca todas as páginas do período (limite de segurança de 50 páginas)
+      while (hasMore && page <= 50) {
+        const params = new URLSearchParams({ page: String(page), limit: "200", escopo: "todos" });
+        if (filterDataInicio) params.set("dataInicio", filterDataInicio);
+        if (filterDataFim) params.set("dataFim", filterDataFim);
+        const response = await fetch(
+          `${API_BASE}/suporte/movimentacao-juridico/historico?${params.toString()}`,
+          { credentials: "include", cache: "no-store" },
+        );
+        const data = await safeJson(response);
+        if (!response.ok || !data.success) {
+          throw new Error(data.error || `Erro HTTP ${response.status}`);
+        }
+        const pageItems = Array.isArray(data.data) ? data.data : [];
+        all.push(...pageItems);
+        hasMore = Boolean(data.pagination?.hasMore) && pageItems.length > 0;
+        page += 1;
+      }
+      setItems(all);
+    } catch (err: any) {
+      setError(err?.message || "Falha ao carregar as movimentações jurídicas.");
+      setItems([]);
+    } finally {
+      setLoading(false);
+    }
+  }, [filterDataInicio, filterDataFim]);
+
+  useEffect(() => {
+    void loadAll();
+  }, [loadAll]);
+
+  const filtered = useMemo(
+    () => items.filter((item) => isWithinDateRange(item.createdAt, filterDataInicio, filterDataFim)),
+    [items, filterDataInicio, filterDataFim],
+  );
+
+  const exportar = () => {
+    if (filtered.length === 0) return;
+    const esc = (v: unknown) => `"${String(v ?? "").replace(/"/g, '""')}"`;
+    const headers = ["Data/Hora", "Ticket", "Solicitante", "E-mail", "Deal ID", "Status", "Etapa bloqueada", "Resultado", "Link HubSpot"];
+    const rows = filtered.map((item) => [
+      item.createdAt ? new Date(item.createdAt).toLocaleString("pt-BR") : "",
+      item.ticketId,
+      item.solicitanteNome,
+      item.solicitanteEmail,
+      item.dealId,
+      getJuridicoStatusLabel(item),
+      item.etapabloqueada,
+      item.message,
+      item.link || item.safeLink,
+    ].map(esc).join(";"));
+    const csv = "\uFEFF" + [headers.join(";"), ...rows].join("\n");
+    const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `movimentacoes-juridico_${filterDataInicio || "inicio"}_${filterDataFim || "fim"}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  };
+
+  return (
+    <div className="card p-5">
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h2 className="text-lg font-bold text-[#0f172a]">Movimentações do Jurídico</h2>
+          <p className="text-xs text-[#64748b]">{filtered.length} solicitação(ões) no período</p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <input type="date" value={filterDataInicio} onChange={(e) => setFilterDataInicio(e.target.value)} className="px-2 py-1 border border-[#e2e8f0] rounded text-sm" title="Data inicial" />
+          <span className="text-sm text-[#64748b]">até</span>
+          <input type="date" value={filterDataFim} onChange={(e) => setFilterDataFim(e.target.value)} className="px-2 py-1 border border-[#e2e8f0] rounded text-sm" title="Data final" />
+          <button
+            type="button"
+            onClick={() => void loadAll()}
+            disabled={loading}
+            className="flex items-center gap-1 rounded bg-[#f1f5f9] px-3 py-1 text-sm hover:bg-[#e2e8f0] disabled:opacity-50"
+            title="Atualizar"
+          >
+            <RefreshCw className={cn("h-3 w-3", loading && "animate-spin")} /> Atualizar
+          </button>
+          <button
+            type="button"
+            onClick={exportar}
+            disabled={loading || filtered.length === 0}
+            className="flex items-center gap-1 rounded bg-[#2F6FED] px-3 py-1 text-sm font-semibold text-white hover:bg-[#2F6FED]/90 disabled:opacity-50"
+            title="Exportar dados do período (CSV)"
+          >
+            <Download className="h-3 w-3" /> Exportar
+          </button>
+        </div>
+      </div>
+
+      {error && (
+        <div className="mb-3 rounded-lg bg-red-50 p-3 text-sm text-red-700" role="alert">{error}</div>
+      )}
+
+      {loading && items.length === 0 ? (
+        <div className="flex justify-center py-8">
+          <Loader2 className="h-6 w-6 animate-spin text-[#2F6FED]" />
+        </div>
+      ) : filtered.length === 0 ? (
+        <p className="py-8 text-center text-sm text-[#64748b]">Nenhuma movimentação jurídica no período selecionado.</p>
+      ) : (
+        <div className="overflow-x-auto">
+          <table className="w-full min-w-[800px] text-left text-sm">
+            <thead>
+              <tr className="border-b border-[#e2e8f0] text-xs uppercase text-[#64748b]">
+                <th className="px-3 py-2 font-semibold">Data</th>
+                <th className="px-3 py-2 font-semibold">Solicitante</th>
+                <th className="px-3 py-2 font-semibold">Card HubSpot</th>
+                <th className="px-3 py-2 font-semibold">Status</th>
+                <th className="px-3 py-2 font-semibold">Resultado</th>
+              </tr>
+            </thead>
+            <tbody>
+              {filtered.map((item) => {
+                const isBlocked = item.status === "bloqueado";
+                const isError = item.status === "erro";
+                return (
+                  <tr key={item.ticketId} className="border-b border-[#f1f5f9] align-top">
+                    <td className="whitespace-nowrap px-3 py-3 text-[#475569]">
+                      {item.createdAt ? new Date(item.createdAt).toLocaleString("pt-BR") : "—"}
+                    </td>
+                    <td className="px-3 py-3 text-[#0f172a]">
+                      {item.solicitanteNome || "—"}
+                      {item.solicitanteEmail && <div className="text-xs text-[#94a3b8]">{item.solicitanteEmail}</div>}
+                    </td>
+                    <td className="px-3 py-3">
+                      {item.safeLink ? (
+                        <a href={item.safeLink} target="_blank" rel="noopener noreferrer" className="text-[#2F6FED] underline">
+                          {item.dealId ? `Abrir card #${item.dealId}` : "Abrir card"}
+                        </a>
+                      ) : (
+                        <span className="break-all text-[#64748b]">{item.link || "Link indisponível"}</span>
+                      )}
+                      <div className="mt-1 text-xs text-[#94a3b8]">Ticket #{item.ticketId}</div>
+                    </td>
+                    <td className="px-3 py-3">
+                      <span className={cn(
+                        "inline-flex rounded-full px-2 py-1 text-xs font-semibold",
+                        isBlocked && "bg-amber-100 text-amber-800",
+                        isError && "bg-red-100 text-red-700",
+                        !isBlocked && !isError && item.status !== "processando" && "bg-green-100 text-green-700",
+                        item.status === "processando" && "bg-blue-100 text-blue-700",
+                      )}>
+                        {getJuridicoStatusLabel(item)}
+                      </span>
+                    </td>
+                    <td className="max-w-md px-3 py-3 text-[#475569]">
+                      {item.message || "—"}
+                      {isBlocked && item.etapabloqueada && (
+                        <div className="mt-1 text-xs font-medium text-amber-800">Etapa bloqueada: {item.etapabloqueada}</div>
+                      )}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
     </div>
   );
 }
@@ -3070,6 +3390,7 @@ interface EditModalProps {
   children: React.ReactNode;
   onSave: () => void;
   saving: boolean;
+  saveLabel?: string;
   onConcluir?: () => void;
   concluindo?: boolean;
   concluirDisabled?: boolean;
@@ -3091,6 +3412,7 @@ function EditModal({
   children,
   onSave,
   saving,
+  saveLabel = "Salvar",
   onConcluir,
   concluindo = false,
   concluirDisabled = false,
@@ -3131,7 +3453,7 @@ function EditModal({
             className="px-4 py-2 bg-[#2F6FED] text-white rounded-lg text-sm font-medium flex items-center gap-2 hover:bg-[#2F6FED]/90 disabled:opacity-50"
           >
             {saving ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
-            {saving ? "Salvando..." : "Salvar"}
+            {saving ? "Salvando..." : saveLabel}
           </button>
           {onBloquear && (
             <button
@@ -4094,17 +4416,19 @@ function ReportesSuporteTab() {
                       <td className="whitespace-nowrap">
                         <button
                           onClick={() => setDetalheTicket(ticket)}
-                          className="p-2 rounded-lg hover:bg-[#f1f5f9] text-[#64748b] hover:text-[#2F6FED] transition-colors"
+                          type="button"
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md text-xs font-semibold transition-colors whitespace-nowrap mr-1.5 bg-[#eff6ff] text-[#2F6FED] hover:bg-[#dbeafe]"
                           title="Ver detalhes"
                         >
-                          <Eye className="w-4 h-4" />
+                          <Eye className="w-3.5 h-3.5" /> Detalhes
                         </button>
                         <button
                           onClick={() => openEditModal(ticket)}
-                          className="p-2 rounded-lg hover:bg-[#f1f5f9] text-[#64748b] hover:text-[#2F6FED] transition-colors"
+                          type="button"
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md text-xs font-semibold transition-colors whitespace-nowrap bg-[#0f172a] text-white hover:bg-[#1e293b]"
                           title="Editar"
                         >
-                          <Edit2 className="w-4 h-4" />
+                          <Edit2 className="w-3.5 h-3.5" /> Editar
                         </button>
                       </td>
                     </tr>

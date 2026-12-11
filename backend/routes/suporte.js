@@ -774,20 +774,52 @@ router.post('/buscar-cliente/enviar-suporte', asyncRoute(async (req, res) => {
 router.get('/movimentacao-juridico/historico', requireJuridicoMovementAccess, asyncRoute(async (req, res) => {
   res.set('Cache-Control', 'no-store');
   const { page, limit, offset } = pageParams(req.query);
+
+  // escopo=todos (Visão SalesOps): retorna as movimentações de todos os usuários.
+  // Restrito a ADMINISTRATIVO+; para os demais o parâmetro é ignorado.
+  const verTodos = req.query.escopo === 'todos' &&
+    req.supportLevel >= accessControl.LEVELS.ADMINISTRATIVO;
+
+  const isoDate = /^\d{4}-\d{2}-\d{2}$/;
+  const dataInicio = typeof req.query.dataInicio === 'string' && req.query.dataInicio ? req.query.dataInicio : null;
+  const dataFim = typeof req.query.dataFim === 'string' && req.query.dataFim ? req.query.dataFim : null;
+  if ((dataInicio && !isoDate.test(dataInicio)) || (dataFim && !isoDate.test(dataFim))) {
+    throw fail(400, 'Período inválido: use datas no formato AAAA-MM-DD.');
+  }
+
+  const where = [
+    `categoria = 'movimentacao Juridico'`,
+    `tipo_ticket = 'MovimentacaoJuridico'`,
+  ];
+  const params = [];
+  if (!verTodos) {
+    params.push(req.supportActor.email);
+    where.push(`LOWER(TRIM(COALESCE(metadados->>'solicitante_email', ''))) = $${params.length}`);
+  }
+  if (dataInicio) {
+    params.push(dataInicio);
+    where.push(`encaminhado_em >= $${params.length}::date`);
+  }
+  if (dataFim) {
+    params.push(dataFim);
+    where.push(`encaminhado_em < ($${params.length}::date + INTERVAL '1 day')`);
+  }
+  params.push(limit + 1, offset);
+
   const result = await pool.query(`
     SELECT id_ticket, status, descricao, encaminhado_em,
            metadados->>'deal_id' AS deal_id,
            metadados->>'link_hub' AS link_hub,
            metadados->>'status_movimentacao' AS status_movimentacao,
            metadados->>'etapabloqueada' AS etapabloqueada,
-           metadados->>'mensagem' AS mensagem
+           metadados->>'mensagem' AS mensagem,
+           metadados->>'solicitante_nome' AS solicitante_nome,
+           metadados->>'solicitante_email' AS solicitante_email
       FROM app_comissionamento.tickets_suporte
-     WHERE categoria = 'movimentacao Juridico'
-       AND tipo_ticket = 'MovimentacaoJuridico'
-       AND LOWER(TRIM(COALESCE(metadados->>'solicitante_email', ''))) = $1
+     WHERE ${where.join('\n       AND ')}
      ORDER BY encaminhado_em DESC NULLS LAST, id_ticket DESC
-     LIMIT $2 OFFSET $3`,
-  [req.supportActor.email, limit + 1, offset]);
+     LIMIT $${params.length - 1} OFFSET $${params.length}`,
+  params);
 
   const portalId = String(HUBSPOT_PORTAL_ID_CONFIGURED || '').trim();
   const data = result.rows.slice(0, limit).map(row => {
@@ -802,6 +834,8 @@ router.get('/movimentacao-juridico/historico', requireJuridicoMovementAccess, as
       etapabloqueada: row.etapabloqueada,
       message: row.mensagem || row.descricao,
       createdAt: row.encaminhado_em,
+      solicitanteNome: row.solicitante_nome || null,
+      solicitanteEmail: row.solicitante_email || null,
     };
   });
 
@@ -1398,6 +1432,8 @@ router.get('/ticket-suporte', requireReportAccess, asyncRoute(async (req, res) =
            COALESCE(categoria,'') AS categoria, prioridade,
            CASE WHEN jsonb_typeof(metadados->'arquivos') = 'array'
                 THEN metadados->'arquivos' ELSE '[]'::jsonb END AS arquivos,
+           CASE WHEN jsonb_typeof(metadados->'historico_revisao') = 'array'
+                THEN jsonb_array_length(metadados->'historico_revisao') ELSE 0 END AS revisoes_solicitadas,
            encaminhado_em AS criado_em, atualizado_em, concluido_em
     FROM app_comissionamento.tickets_suporte
     WHERE tipo_ticket = 'Reporte'
@@ -1407,6 +1443,99 @@ router.get('/ticket-suporte', requireReportAccess, asyncRoute(async (req, res) =
   [scope.email, scope.name, limit + 1, offset]);
   res.json({ success: true, data: result.rows.slice(0, limit),
     pagination: { page, limit, hasMore: result.rows.length > limit } });
+}));
+
+router.post('/tickets-suporte/:id/revisao', asyncRoute(async (req, res) => {
+  const actorLevel = req.supportLevel || accessControl.getEffectiveAccessLevel(req.supportActor);
+  const canRequestReview =
+    actorLevel === accessControl.LEVELS.SUPERVISAO ||
+    actorLevel >= accessControl.LEVELS.COORDENADOR;
+  if (!canRequestReview) throw fail(403, 'A solicitação de revisão é restrita a Supervisores e Coordenadores.');
+
+  const id = recordId(req.params.id);
+  const descricaoRevisao = text(req.body.descricao, 'Descrição da revisão', {
+    required: true,
+    max: 50000,
+  });
+  const actor = req.supportActor;
+
+  const result = await transaction(async client => {
+    const current = await client.query(`
+      SELECT id_ticket, titulo, descricao, status, categoria, metadados
+        FROM app_comissionamento.tickets_suporte
+       WHERE id_ticket = $1 AND tipo_ticket = 'Reporte'
+       FOR UPDATE`,
+    [id]);
+    if (!current.rowCount) throw fail(404, 'Reporte não encontrado.');
+
+    const ticket = current.rows[0];
+    const metadados = parseJsonObject(ticket.metadados);
+    const solicitanteEmail = String(metadados.solicitante_email || '').trim().toLowerCase();
+    if (solicitanteEmail !== String(actor.email || '').trim().toLowerCase()) {
+      throw fail(403, 'Você só pode solicitar revisão dos seus próprios reportes.');
+    }
+    if (normalizeAccessValue(ticket.status) !== normalizeAccessValue('CONCLUÍDO')) {
+      throw fail(409, 'Somente reportes concluídos podem ser enviados para revisão.');
+    }
+
+    const historico = Array.isArray(metadados.historico_revisao)
+      ? metadados.historico_revisao
+      : [];
+
+    const now = new Date();
+    const solicitante = actor.nome || actor.email;
+    const descricaoHistorica =
+      `Solicitação de revisão #${historico.length + 1} — ` +
+      `${now.toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' })} — ${solicitante}\n` +
+      descricaoRevisao;
+    const descricaoAtual = String(ticket.descricao || '');
+    const descricaoAtualizada = descricaoAtual
+      ? `${descricaoAtual}\n\n${descricaoHistorica}`
+      : descricaoHistorica;
+    const novaEntrada = {
+      numero: historico.length + 1,
+      descricao: descricaoRevisao,
+      solicitante,
+      solicitante_email: actor.email,
+      cargo: actor.cargo || '',
+      solicitado_em: now.toISOString(),
+    };
+    const novosMetadados = {
+      ...metadados,
+      historico_revisao: [...historico, novaEntrada],
+    };
+
+    const notificacao = await teamsNotificador.enviar({
+      titulo: `Solicitação de revisão do reporte #${id}: ${ticket.titulo || ''}`,
+      assunto: metadados.assunto || ticket.categoria || 'Outro',
+      descricao: `Nova solicitação de revisão do reporte #${id}.\n\n${descricaoRevisao}`,
+      solicitante,
+      equipe: actor.nome_equipe || metadados.equipe_nome || '',
+      status: 'REVISÃO',
+      idTicket: id,
+    });
+    if (!notificacao?.success) {
+      throw fail(502, notificacao?.error || 'Não foi possível enviar a notificação ao Teams; o reporte não foi alterado.');
+    }
+
+    await client.query(`
+      UPDATE app_comissionamento.tickets_suporte
+         SET status = 'REVISÃO',
+             descricao = $1,
+             metadados = $2::jsonb,
+             concluido_em = NULL,
+             atualizado_em = NOW()
+       WHERE id_ticket = $3 AND tipo_ticket = 'Reporte'`,
+    [descricaoAtualizada, JSON.stringify(novosMetadados), id]);
+
+    return { revisoesSolicitadas: historico.length + 1 };
+  });
+
+  res.json({
+    success: true,
+    message: 'Reporte enviado para revisão e notificado no Teams.',
+    revisoes_solicitadas: result.revisoesSolicitadas,
+  });
 }));
 
 // ============================================================
@@ -2074,6 +2203,16 @@ router.patch('/tickets-suporte/:id', asyncRoute(async (req, res) => {
     if (!current.rowCount) throw fail(404, 'Ticket de suporte não encontrado.');
 
     const ticketAtual = current.rows[0];
+    if (
+      hasStatus &&
+      normalizeAccessValue(ticketAtual.status) === normalizeAccessValue('CONCLUÍDO') &&
+      normalizeAccessValue(status) === normalizeAccessValue('REVISÃO')
+    ) {
+      throw fail(
+        400,
+        'Use a ação Solicitar revisão para alterar um reporte concluído; ela exige descrição e registra a solicitação.',
+      );
+    }
 
     if (apenasDados) {
       const statusNorm = normalizeAccessValue(ticketAtual.status);
